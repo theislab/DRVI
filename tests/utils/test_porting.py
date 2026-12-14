@@ -15,7 +15,7 @@ import pytest
 import torch
 
 from drvi.utils import port_to_scvi_tools
-from drvi.utils.porting import DRVIPorter, DRVIPortError
+from drvi.utils.porting import DRVIPorter, DRVIPortError, _DrviPy021ToDrviPy022
 
 _FIXTURES = Path(__file__).parent.parent / "data" / "porting"
 
@@ -266,3 +266,28 @@ class TestActivationCoverage:
         }
         with pytest.raises(DRVIPortError, match="different hidden activations"):
             porter._activation_fn()
+
+
+class TestDrviPy021Migration:
+    """0.2.1 names that are also valid in 0.2.2 must still be migrated or rejected, not skipped."""
+
+    @pytest.mark.parametrize(("old_gl", "new_gl"), [("pnb_softmax", "pnb"), ("normal", "normal_unit_var")])
+    def test_renamed(self, old_gl, new_gl):
+        params = {"gene_likelihood": old_gl}
+        _DrviPy021ToDrviPy022().apply(params)
+        assert params["gene_likelihood"] == new_gl
+
+    @pytest.mark.parametrize("old_gl", ["pnb", "poisson"])
+    def test_dropped(self, old_gl):
+        with pytest.raises(DRVIPortError, match="dropped in drvi 0.2.2"):
+            _DrviPy021ToDrviPy022().apply({"gene_likelihood": old_gl})
+
+    def test_dropped_rejected_end_to_end(self, tmp_path):
+        """The 0.2.1 hop is wired into port_to_scvi_tools (0.2.1 ``pnb`` had no softmax and is dropped)."""
+        src = _stage(tmp_path, "default")
+        ckpt = torch.load(f"{src}/model.pt", map_location="cpu", weights_only=False)
+        ckpt["attr_dict"]["registry_"]["drvi_version"] = "0.2.1"
+        ckpt["attr_dict"]["init_params_"]["kwargs"]["model_kwargs"]["gene_likelihood"] = "pnb"
+        torch.save(ckpt, f"{src}/model.pt")
+        with pytest.raises(DRVIPortError, match="gene_likelihood 'pnb' was dropped in drvi 0.2.2"):
+            port_to_scvi_tools(src)
