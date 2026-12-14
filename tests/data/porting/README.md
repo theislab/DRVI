@@ -5,13 +5,13 @@ Real `drvi-py < 0.3.0` DRVI checkpoints used by `tests/utils/test_porting.py` to
 `model.pt` in the **old** (pre-0.3.0) drvi-py format — the format the porter consumes — and an
 `expected.npz` with what the original drvi-py model computes on the recipe's data (see below).
 
-| fixture                 | model configuration                                              |
-| ----------------------- | ---------------------------------------------------------------- |
-| `default`               | defaults (gene dispersion, `decoder_reuse_weights="everywhere"`) |
-| `reuse_nowhere`         | `decoder_reuse_weights="nowhere"`                                |
-| `dispersion_gene_batch` | `dispersion="gene-batch"`                                        |
-| `dispersion_gene_cell`  | `dispersion="gene-cell"`                                         |
-| `n_split_1`             | `n_split_latent=1` (no latent splitting: a plain decoder)        |
+| fixture                 | model configuration                                                                                  |
+| ----------------------- | ---------------------------------------------------------------------------------------------------- |
+| `default`               | defaults (gene dispersion, `decoder_reuse_weights="everywhere"`)                                     |
+| `reuse_nowhere`         | `decoder_reuse_weights="nowhere"`                                                                    |
+| `dispersion_gene_batch` | `dispersion="gene-batch"`                                                                            |
+| `dispersion_gene_cell`  | `dispersion="gene-cell"`                                                                             |
+| `n_split_1`             | `n_split_latent=1` (no latent splitting: a plain decoder)                                            |
 | `v021_nb_orig`          | trained with **drvi-py 0.2.1**, `gene_likelihood="nb_orig"` (exercises the 0.2.1 -> 0.2.2 migration) |
 
 `v021_nb_orig` must come from a drvi-py 0.2.1 checkout (it exercises the 0.2.1 -> 0.2.2 hop) with the same
