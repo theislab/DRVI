@@ -218,8 +218,9 @@ class DRVIPorter:
         for inner in init.get("kwargs", {}).values():
             if isinstance(inner, dict):  # >=0.2 nests architecture args under kwargs["model_kwargs"]
                 params.update(inner)
-        for deprecated in ("categorical_covariates", "batch_key"):
-            params.pop(deprecated, None)
+        # not model arguments: deprecated ones, and what scvi-tools <= 1.3.0 also recorded
+        for ignored in ("categorical_covariates", "batch_key", "adata", "registry"):
+            params.pop(ignored, None)
         if self._n_split(params) == 1:
             # drvi-py ignores these when it does not split the latent
             params.pop("split_method", None)

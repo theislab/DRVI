@@ -50,6 +50,7 @@ _SINGLE_SPLIT = {"n_split_latent": 1, "split_method": "split_mask", "split_aggre
         ("v021_nb_orig", {}, {"gene_likelihood": "nb"}),  # a real drvi-py 0.2.1 checkpoint
         ("default", {"version": "0.2.1", "gene_likelihood": "pnb_softmax"}, {"gene_likelihood": "pnb"}),
         ("default", {"version": "0.2.1", "gene_likelihood": "nb_softmax"}, {"gene_likelihood": "nb"}),
+        ("default", {"registry": None}, {"gene_likelihood": "pnb"}),  # recorded by scvi-tools <= 1.3.0
         ("default", {"split_aggregation": "sum"}, {"split_aggregation": "mean"}),
         ("default", {"split_method": "split_map@8"}, {"split_method": "split_map"}),  # @N: the stored width
         ("default", {"use_layer_norm": "decoder"}, {"use_layer_norm": "decoder"}),

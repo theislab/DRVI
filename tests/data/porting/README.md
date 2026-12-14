@@ -45,7 +45,7 @@ model.save("tests/data/porting/<fixture>", overwrite=True, save_anndata=False)
 
 ## Reference outputs (`expected.npz`)
 
-`TestPortedModelMatchesDrviPy` loads each ported checkpoint in scvi-tools and compares it numerically
+`test_ported_model_matches_drvi_py` loads each ported checkpoint in scvi-tools and compares it numerically
 with `expected.npz`, which must be computed **with the drvi-py release that saved the fixture** (not
 with the porter or scvi-tools), right after the recipe above:
 
