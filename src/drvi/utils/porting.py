@@ -7,13 +7,15 @@ import warnings
 from pathlib import Path
 
 import torch
-from packaging.version import Version
+from packaging.version import InvalidVersion, Version
 
 logger = logging.getLogger(__name__)
 
 __all__ = ["port_to_scvi_tools", "DRVIPorter", "DRVIPortError"]
 
 _MODEL_FILE = "model.pt"
+# Oldest supported drvi-py release.
+_MIN_SUPPORTED_VERSION = Version("0.2.0")
 _NEW_ISSUE_URL = "https://github.com/theislab/drvi/issues/new"
 
 
@@ -50,12 +52,12 @@ class _Identity(_Migration):
 class _DrviPy021ToDrviPy022(_Migration):
     """Migration for drvi 0.2.2: gene_likelihood renames and prior_init_obs removal."""
 
-    # old gene_likelihood -> (current name, dispersion forced by the rename).
+    # old gene_likelihood -> (current name, dispersion forced by the rename); old "nb" / "pnb" had no softmax.
     RENAMES = {
         "pnb_softmax": ("pnb", None),
         "poisson_orig": ("poisson", None),
         "nb_orig": ("nb", None),
-        "nb": ("nb", None),
+        "nb_softmax": ("nb", None),
         "normal": ("normal_unit_var", None),
         "normal_v": ("normal", "gene-cell"),
         "normal_sv": ("normal", "gene"),
@@ -85,6 +87,8 @@ class _DrviPy027ToScviTools150(_Migration):
             value = params.get(key)
             if value is None:
                 continue
+            if key == "split_method" and isinstance(value, str) and value.startswith("split_map@"):
+                value = "split_map"  # N is read from the checkpoint
             if value not in mapping:
                 raise DRVIPortError(f"{key} '{value}'")
             params[key] = mapping[value]
@@ -111,12 +115,43 @@ class DRVIPorter:
     state-dict, ``init_params_`` and ``registry_`` are rewritten to scvi-tools' layout.
     """
 
-    # param -> (values scvi-tools can reproduce, reason phrase); any other value is not portable.
-    REQUIRED_VALUES = {
-        "covariate_modeling_strategy": ({"one_hot"}, "models categorical covariates as one-hot only"),
-        "var_activation": ({"exp"}, "uses the exp variance activation only"),
-        "prior": ({"normal"}, "supports the standard normal prior only"),
+    # param -> (portable values, reason); any other value is rejected.
+    REQUIRED_VALUES: dict[str, tuple[set, str]] = {
+        "covariate_modeling_strategy": (
+            {"one_hot"},
+            "scvi-tools DRVI models categorical covariates as one-hot only",
+        ),
+        "var_activation": ({"exp"}, "scvi-tools DRVI uses the exp variance activation only"),
+        "prior": ({"normal"}, "scvi-tools DRVI supports the standard normal prior only"),
+        "use_layer_norm": ({"both", "decoder"}, "scvi-tools DRVI always applies layer normalization in the decoder"),
+        "use_batch_norm": ({"none"}, "models with batch normalization are not supported"),
+        "deeply_inject_covariates": ({False}, "scvi-tools DRVI injects covariates differently in deep layers"),
+        "encoder_layer_factory": (set(), "custom layer factories are not supported"),
+        "decoder_layer_factory": (set(), "custom layer factories are not supported"),
     }
+    # Every model argument the porter handles; any other argument is rejected.
+    KNOWN_PARAMS = frozenset(
+        {
+            # translated
+            "split_method", "split_aggregation", "n_split_latent", "gene_likelihood", "dispersion",
+            "mean_activation", "extra_encoder_kwargs", "extra_decoder_kwargs", "encoder_dropout_rate",
+            # checked
+            "covariate_modeling_strategy", "var_activation", "prior", "prior_init_obs", "use_layer_norm",
+            "use_batch_norm", "deeply_inject_covariates", "encoder_layer_factory", "decoder_layer_factory",
+            "decoder_dropout_rate",
+            # read from the state-dict shapes instead
+            "n_latent", "encoder_dims", "decoder_dims", "decoder_reuse_weights", "encode_covariates",
+            # unused by portable models
+            "categorical_embedding_dims", "affine_batch_norm",
+            # training-only
+            "input_dropout_rate", "fill_in_the_blanks_ratio", "reconstruction_strategy",
+            "last_layer_gradient_scale",
+        }
+    )  # fmt: skip
+    # portable keys of extra_encoder_kwargs / extra_decoder_kwargs.
+    KNOWN_EXTRA_KWARGS = frozenset({"activation_fn"})
+    # portable gene likelihoods (after migration).
+    SUPPORTED_GENE_LIKELIHOODS = {"nb", "pnb"}
     # param -> default; a non-default value only affects training and is dropped with a warning.
     TRAINING_ONLY = {
         "input_dropout_rate": 0.0,
@@ -144,11 +179,17 @@ class DRVIPorter:
         self._old_registry = self._attr.get("registry_", {})
 
         self.params = self._parse_params()
-        self.arch = self._infer_architecture()
-        forced_dispersion = self.params.get("dispersion")
-        if forced_dispersion is not None:
-            self.arch["dispersion"] = forced_dispersion
         self._check_capabilities()
+        try:
+            self.arch = self._infer_architecture()
+        except KeyError as missing:
+            raise DRVIPortError(f"unrecognized checkpoint layout (no parameter {missing})") from None
+        forced_dispersion = self.params.get("dispersion")
+        if forced_dispersion is not None and forced_dispersion != self.arch["dispersion"]:
+            raise DRVIPortError(
+                f"dispersion={forced_dispersion!r} does not match the checkpoint parameters "
+                f"({self.arch['dispersion']!r})"
+            )
 
         self.mean_activation = self._translate_mean_activation(self.params.get("mean_activation"))
         self.mean_activation_wrapped = self.mean_activation is not None
@@ -179,22 +220,61 @@ class DRVIPorter:
                 params.update(inner)
         for deprecated in ("categorical_covariates", "batch_key"):
             params.pop(deprecated, None)
+        if self._n_split(params) == 1:
+            # drvi-py ignores these when it does not split the latent
+            params.pop("split_method", None)
+            params.pop("split_aggregation", None)
 
         # Walk the version chain from the saved model up to the final version, applying each hop.
-        pkg = "drvi"
-        version = Version(self._old_registry.get("drvi_version") or "0.1.0")
+        pkg, version = "drvi", self._saved_version()
         hops = sorted((k for k in _MIGRATION_CHAIN if len(k) == 4), key=lambda k: Version(k[1]))
+        if version > max(Version(h[1]) for h in hops if h[0] == pkg):
+            raise DRVIPortError(f"it was saved by drvi-py {version}, which is newer than this porter knows")
         while hop := next((h for h in hops if h[0] == pkg and version <= Version(h[1])), None):
             if migration := _MIGRATION_CHAIN[hop]:  # None means the hop needs no parameter change
                 migration.apply(params)
             pkg, version = hop[2], Version(hop[3])
         return params
 
+    def _n_split(self, params: dict) -> int | None:
+        """The number of latent splits drvi-py used: ``n_split_latent``, where -1/None mean ``n_latent``."""
+        n_split = params.get("n_split_latent")
+        if n_split not in (None, -1):
+            return n_split
+        mean_encoder = self._old_sd.get("z_encoder.mean_encoder.fc_layers.Layer 0.0.weight")
+        return None if mean_encoder is None else mean_encoder.shape[0]  # None: unrecognized layout
+
+    def _saved_version(self) -> Version:
+        """The drvi-py version that saved the checkpoint; unsupported versions are rejected."""
+        saved_version = self._old_registry.get("drvi_version")
+        if saved_version is None:
+            raise DRVIPortError("no drvi-py version is recorded in the checkpoint (is it a drvi-py model?)")
+        try:
+            version = Version(str(saved_version))
+        except InvalidVersion:
+            raise DRVIPortError(f"unrecognized drvi-py version {saved_version!r} in the checkpoint") from None
+        if version < _MIN_SUPPORTED_VERSION:
+            raise DRVIPortError(
+                f"it was saved by drvi-py {version}; only drvi-py >= {_MIN_SUPPORTED_VERSION} checkpoints are supported"
+            )
+        return version
+
     def _check_capabilities(self) -> None:
+        unknown = sorted(set(self.params) - self.KNOWN_PARAMS)
+        if unknown:
+            raise DRVIPortError(f"unrecognized model argument(s) {unknown}")
+        gene_likelihood = self.params.get("gene_likelihood")  # None: drvi's default, "pnb"
+        if gene_likelihood is not None and gene_likelihood not in self.SUPPORTED_GENE_LIKELIHOODS:
+            supported = " and ".join(repr(name) for name in sorted(self.SUPPORTED_GENE_LIKELIHOODS))
+            raise DRVIPortError(f"gene_likelihood={gene_likelihood!r}: only {supported} models can be ported")
         for param, (allowed, reason) in self.REQUIRED_VALUES.items():
             value = self.params.get(param)
             if value is not None and value not in allowed:
-                raise DRVIPortError(f"{param}={value!r}: scvi-tools DRVI {reason}")
+                raise DRVIPortError(f"{param}={value!r}: {reason}")
+        for param in ("extra_encoder_kwargs", "extra_decoder_kwargs"):
+            extra = sorted(set(self.params.get(param) or {}) - self.KNOWN_EXTRA_KWARGS)
+            if extra:
+                raise DRVIPortError(f"{param} {extra} cannot be reproduced")
         if any(".emb_list." in k or k.startswith("shared_covariate_emb") for k in self._old_sd):
             raise DRVIPortError("the model uses learned covariate embeddings")
         # scvi-tools DecoderDRVI hardcodes dropout_rate=0, so decoder dropout can't be reproduced.
@@ -239,12 +319,10 @@ class DRVIPorter:
         spell as a string is passed through (its ``_resolve_activation`` accepts a class directly).
         """
         resolved = {
-            self._to_activation_value(self.params[key]["activation_fn"])
+            # drvi's default is ELU
+            self._to_activation_value((self.params.get(key) or {}).get("activation_fn") or "elu")
             for key in ("extra_encoder_kwargs", "extra_decoder_kwargs")
-            if isinstance(self.params.get(key), dict) and self.params[key].get("activation_fn") is not None
         }
-        if not resolved:
-            return "elu"  # drvi's default hidden activation
         if len(resolved) > 1:
             raise DRVIPortError("the encoder and decoder use different hidden activations")
         return resolved.pop()
@@ -290,19 +368,36 @@ class DRVIPorter:
         if len(enc_layers) != len(dec_layers):
             raise DRVIPortError("encoder and decoder have different layer counts")
 
-        split_weight = state.get("decoder.split_transformation_weight")  # (n_split, in, out)
         head_shared = state["decoder.params_nets.mean.fc_layers.Layer 0.0.weight"].dim() == 2
         return {
             "n_input": n_input,
             "n_latent": n_latent,
             "n_hidden": widths.pop(),
             "n_layers": len(enc_layers),
-            "n_split": split_weight.shape[0] if split_weight is not None else n_latent,
-            "n_split_output": split_weight.shape[2] if split_weight is not None else n_latent,
-            "split_method": "split_map" if split_weight is not None else "split_diag",
+            **self._infer_split(n_latent),
             "dispersion": self._infer_dispersion(),
             "decoder_reuse_weights": self._reuse_weights(hidden_shared, head_shared),
         }
+
+    def _infer_split(self, n_latent: int) -> dict:
+        """scvi-tools' split arguments for the checkpoint; arguments contradicting its weights are rejected.
+
+        drvi-py does not split the latent when ``n_split_latent`` is 1: one ``split_mask`` split in scvi-tools.
+        """
+        split_weight = self._old_sd.get("decoder.split_transformation_weight")  # (n_split, in, out)
+        n_split = self._n_split(self.params)
+        split_method = "split_mask" if n_split == 1 else self.params.get("split_method", "split_map")
+
+        if split_weight is not None:
+            stored_method, stored_n_split, n_split_output = "split_map", split_weight.shape[0], split_weight.shape[2]
+        else:  # split_diag, or no splitting
+            stored_method, stored_n_split, n_split_output = "split_mask", (1 if n_split == 1 else n_latent), n_latent
+        if split_method != stored_method or n_split != stored_n_split:
+            raise DRVIPortError(
+                f"split_method={split_method!r} with n_split_latent={n_split} does not match the checkpoint "
+                f"parameters ({stored_method!r} with {stored_n_split} splits)"
+            )
+        return {"n_split": int(stored_n_split), "split_method": split_method, "n_split_output": int(n_split_output)}
 
     def _infer_dispersion(self) -> str:
         state = self._old_sd
@@ -330,18 +425,18 @@ class DRVIPorter:
 
     # -- init_params_ / registry_ ------------------------------------------------------------------
     def _init_params(self) -> dict:
-        # split_method / split_aggregation were already translated to scvi-tools' spelling by the
-        # drvi-py -> scvi-tools migration; the defaults below are identical in both.
+        # split_aggregation is already in scvi-tools' spelling; its default is the same in both.
         non_kwargs = {
             "n_latent": self.arch["n_latent"],
             "n_split_latent": self.arch["n_split"],
-            "split_method": self.params.get("split_method", "split_map"),
+            "split_method": self.arch["split_method"],
             "split_aggregation": self.params.get("split_aggregation", "logsumexp"),
             "gene_likelihood": self.params.get("gene_likelihood", "pnb"),  # drvi's default
         }
         kwargs = {
             "n_hidden": self.arch["n_hidden"],
             "n_layers": self.arch["n_layers"],
+            "dropout_rate": self.params.get("encoder_dropout_rate", 0.1),  # encoder only; decoder has none
             "dispersion": self.arch["dispersion"],
             "decoder_reuse_weights": self.arch["decoder_reuse_weights"],
             "mean_activation": self.mean_activation,
