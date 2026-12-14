@@ -50,7 +50,6 @@ class _Identity(_Migration):
 class _DrviPy021ToDrviPy022(_Migration):
     """Migration for drvi 0.2.2: gene_likelihood renames and prior_init_obs removal."""
 
-    VALID_GENE_LIKELIHOOD = {"nb", "pnb", "zinb", "poisson", "normal", "normal_unit_var"}
     # old gene_likelihood -> (current name, dispersion forced by the rename).
     RENAMES = {
         "pnb_softmax": ("pnb", None),
@@ -64,7 +63,7 @@ class _DrviPy021ToDrviPy022(_Migration):
 
     def apply(self, params: dict) -> None:
         gene_likelihood = params.get("gene_likelihood")
-        if gene_likelihood is not None and gene_likelihood not in self.VALID_GENE_LIKELIHOOD:
+        if gene_likelihood is not None:
             if gene_likelihood not in self.RENAMES:
                 raise DRVIPortError(f"gene_likelihood '{gene_likelihood}' was dropped in drvi 0.2.2")
             params["gene_likelihood"], forced_dispersion = self.RENAMES[gene_likelihood]
