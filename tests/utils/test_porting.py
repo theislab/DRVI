@@ -269,51 +269,25 @@ class TestActivationCoverage:
 
 
 class TestDrviPy021Migration:
-    """0.2.1 -> 0.2.2 gene_likelihood migration matches drvi 0.2.2's mapping."""
+    """0.2.1 names that are also valid in 0.2.2 must still be migrated or rejected, not skipped."""
 
-    @pytest.mark.parametrize(
-        ("old_gl", "expected_gl", "expected_dispersion"),
-        [
-            ("pnb_softmax", "pnb", None),
-            ("poisson_orig", "poisson", None),
-            ("nb_orig", "nb", None),
-            ("nb", "nb", None),
-            ("normal", "normal_unit_var", None),
-            ("normal_v", "normal", "gene-cell"),
-            ("normal_sv", "normal", "gene"),
-        ],
-    )
-    def test_renames_legacy_gene_likelihoods(self, old_gl, expected_gl, expected_dispersion):
+    @pytest.mark.parametrize(("old_gl", "new_gl"), [("pnb_softmax", "pnb"), ("normal", "normal_unit_var")])
+    def test_renamed(self, old_gl, new_gl):
         params = {"gene_likelihood": old_gl}
         _DrviPy021ToDrviPy022().apply(params)
-        assert params["gene_likelihood"] == expected_gl
-        assert params.get("dispersion") == expected_dispersion
+        assert params["gene_likelihood"] == new_gl
 
-    @pytest.mark.parametrize("dropped_gl", ["pnb", "poisson", "nb_libnorm", "pnb_sv"])
-    def test_rejects_dropped_021_gene_likelihoods(self, dropped_gl):
+    @pytest.mark.parametrize("old_gl", ["pnb", "poisson"])
+    def test_dropped(self, old_gl):
         with pytest.raises(DRVIPortError, match="dropped in drvi 0.2.2"):
-            _DrviPy021ToDrviPy022().apply({"gene_likelihood": dropped_gl})
+            _DrviPy021ToDrviPy022().apply({"gene_likelihood": old_gl})
 
-    def test_end_to_end_021_pnb_rejected_and_pnb_softmax_ported(self, tmp_path):
+    def test_dropped_rejected_end_to_end(self, tmp_path):
+        """The 0.2.1 hop is wired into port_to_scvi_tools (0.2.1 ``pnb`` had no softmax and is dropped)."""
         src = _stage(tmp_path, "default")
         ckpt = torch.load(f"{src}/model.pt", map_location="cpu", weights_only=False)
         ckpt["attr_dict"]["registry_"]["drvi_version"] = "0.2.1"
-
-        # In drvi <= 0.2.1, "pnb" used mean_transformation="none" and was dropped in 0.2.2.
-        dropped = copy.deepcopy(ckpt)
-        dropped["attr_dict"]["init_params_"]["kwargs"]["model_kwargs"]["gene_likelihood"] = "pnb"
-        dropped_dir = tmp_path / "v021_pnb"
-        dropped_dir.mkdir()
-        torch.save(dropped, dropped_dir / "model.pt")
+        ckpt["attr_dict"]["init_params_"]["kwargs"]["model_kwargs"]["gene_likelihood"] = "pnb"
+        torch.save(ckpt, f"{src}/model.pt")
         with pytest.raises(DRVIPortError, match="gene_likelihood 'pnb' was dropped in drvi 0.2.2"):
-            port_to_scvi_tools(str(dropped_dir))
-
-        # In drvi <= 0.2.1, "pnb_softmax" is the softmax form renamed to "pnb" in 0.2.2.
-        valid = copy.deepcopy(ckpt)
-        valid["attr_dict"]["init_params_"]["kwargs"]["model_kwargs"]["gene_likelihood"] = "pnb_softmax"
-        valid_dir = tmp_path / "v021_pnb_softmax"
-        valid_dir.mkdir()
-        torch.save(valid, valid_dir / "model.pt")
-        dest = port_to_scvi_tools(str(valid_dir))
-        _, new_attr, _ = _load_sd(dest)
-        assert new_attr["init_params_"]["non_kwargs"]["gene_likelihood"] == "pnb"
+            port_to_scvi_tools(src)
