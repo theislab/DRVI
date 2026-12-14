@@ -27,6 +27,10 @@ and this project adheres to [Semantic Versioning][].
 - Emptied the `drvi.utils.tl` tools namespace (`drvi.utils.tools`): removed `set_latent_dimension_stats`, `traverse_latent`, `calculate_differential_vars`, `get_split_effects`, and `iterate_on_top_differential_vars`. The latent-traversal interpretability pipeline is superseded by the scvi-tools DRVI model's built-in `set_latent_dimension_stats` / `calculate_interpretability_scores` / `get_interpretability_scores`. The `drvi.utils.tl` namespace is kept (now empty) as a stable import location.
 - Removed the traversal-based plotting functions `drvi.utils.pl.show_top_differential_vars`, `plot_relevant_genes_on_umap`, `show_differential_vars_scatter_plot`, `differential_vars_heatmap`, and `make_heatmap_groups` (they consumed the removed traversal outputs). `plot_interpretability_scores` (which visualizes the model's `get_interpretability_scores`) and the latent-dimension plots remain.
 
+### Fixed
+
+- `drvi.utils.port_to_scvi_tools` now guarantees an exact port: a `drvi-py` 0.2.0 - 0.2.8 model is ported when scvi-tools DRVI reproduces it exactly, and a `DRVIPortError` explains why otherwise. It newly supports models without latent splitting (`n_split_latent=1`), `nb_softmax` (`drvi-py <= 0.2.1`) and `split_map@N` models, and carries over the encoder dropout rate.
+
 ## [0.2.8] - 2026-10-14
 
 ### Fixed
