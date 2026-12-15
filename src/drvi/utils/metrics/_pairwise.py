@@ -3,7 +3,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 from scipy import stats
-from sklearn.metrics.cluster import entropy, mutual_info_score
+from sklearn.metrics import mutual_info_score
 from sklearn.preprocessing import KBinsDiscretizer
 
 
@@ -227,7 +227,7 @@ def discrete_scaled_mutual_info_score(
     n_targets = gt_01.shape[1]
     result = np.zeros([n_vars, n_targets])
     for j in range(n_targets):
-        h_target = entropy(gt_01[:, j])
+        h_target = stats.entropy(np.unique(gt_01[:, j], return_counts=True)[1])
         for i in range(n_vars):
             result[i, j] = mutual_info_score(all_vars_discrete[:, i], gt_01[:, j]) / h_target
     return result
