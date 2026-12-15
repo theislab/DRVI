@@ -11,13 +11,20 @@ and this project adheres to [Semantic Versioning][].
 ## [Unreleased]
 
 ### Added
+- `model.set_latent_dimension_and_cell_stats` sets the latent dimension stats in `embed.var` and a per-cell decoder total in `embed.obs["drvi_decoder_log_total"]`.
 
 ### Changed
-- `set_latent_dimension_stats` now also stores each cell's total decoder output (log space) in `embed.obs["_decoder_log_total"]`, and `get_reconstruction_effect_of_each_split` returns it as a second value: `(effect, total_effect_per_cell)`.
+- `iterate_on_effect_of_splits_within_distribution` also yields the per-cell decoder total.
+
+### Deprecated
+- `model.set_latent_dimension_stats`; use `model.set_latent_dimension_and_cell_stats` instead.
+
+### Removed
+- `model.get_reconstruction_effect_of_each_split`.
 
 ### Fixed
-- OOD interpretability (`get_effect_of_splits_out_of_distribution`) now scales the `add_to_counts` pseudo-count to the median empirical cell size (`embed.obs["_decoder_log_total"]`) instead of the sum of every factor's maximum, which overestimated the reference cell and inflated the pseudo-count.
-- OOD interpretability with `split_aggregation="sum"` now uses the LFC of the averaging decoder, `(max f_i - min f_i) / n_splits`, instead of the `logsumexp` formula.
+- OOD interpretability scores no longer inflate the `add_to_counts` pseudo-count: it is now scaled to a typical cell.
+- OOD interpretability scores are now correct for `split_aggregation="sum"`.
 
 ## [0.2.8] - 2026-10-14
 

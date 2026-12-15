@@ -283,11 +283,11 @@ def plot_latent_dims_in_umap(
     """
     if order_col not in embed.var:
         raise ValueError(
-            f'Column "{order_col}" not found in `embed.var`. Please run `set_latent_dimension_stats` to set order.'
+            f'Column "{order_col}" not found in `embed.var`. Please run `set_latent_dimension_and_cell_stats` to set order.'
         )
     if remove_vanished and "vanished" not in embed.var:
         raise ValueError(
-            'Column "vanished" not found in `embed.var`. Please run `set_latent_dimension_stats` to set vanished status.'
+            'Column "vanished" not found in `embed.var`. Please run `set_latent_dimension_and_cell_stats` to set vanished status.'
         )
 
     if max_cells_to_plot is not None and embed.n_obs > max_cells_to_plot:
@@ -452,12 +452,12 @@ def plot_latent_dims_in_heatmap(
     """
     if order_col is not None and order_col not in embed.var:
         raise ValueError(
-            f'Column "{order_col}" not found in `embed.var`. Please run `set_latent_dimension_stats` to set order.'
+            f'Column "{order_col}" not found in `embed.var`. Please run `set_latent_dimension_and_cell_stats` to set order.'
         )
     if remove_vanished:
         if "vanished" not in embed.var:
             raise ValueError(
-                'Column "vanished" not found in `embed.var`. Please run `set_latent_dimension_stats` to set vanished status.'
+                'Column "vanished" not found in `embed.var`. Please run `set_latent_dimension_and_cell_stats` to set vanished status.'
             )
         embed = embed[:, ~embed.var["vanished"]]
 

@@ -82,42 +82,20 @@ class TestInterpretabilityMixin:
         embed = ad.AnnData(latent, obs=adata.obs.copy())
         return adata, model, embed
 
-    def test_get_reconstruction_effect_of_each_split(self, trained_model_outputs):
-        adata, model, _embed = trained_model_outputs
-        n_splits = model.module.n_split_latent
-
-        effects, decoder_log_total = model.get_reconstruction_effect_of_each_split(
-            adata=adata, aggregate_over_cells=True
-        )
-        assert effects.shape == (n_splits,)
-        assert np.all(effects >= 0)
-        assert decoder_log_total.shape == (adata.n_obs,)
-
-        cell_effects, _ = model.get_reconstruction_effect_of_each_split(adata=adata, aggregate_over_cells=False)
-        assert cell_effects.shape == (adata.n_obs, n_splits)
-
-    def test_get_reconstruction_effect_directional(self, trained_model_outputs):
-        adata, model, _embed = trained_model_outputs
-        n_splits = model.module.n_split_latent
-
-        effects, _ = model.get_reconstruction_effect_of_each_split(
-            adata=adata, aggregate_over_cells=True, directional=True
-        )
-        assert effects.shape == (2, n_splits)
-
-    def test_set_latent_dimension_stats(self, trained_model_outputs):
+    def test_set_latent_dimension_and_cell_stats(self, trained_model_outputs):
         adata, model, embed = trained_model_outputs
-        model.set_latent_dimension_stats(embed)
+        model.set_latent_dimension_and_cell_stats(embed)
         for col in ["original_dim_id", "reconstruction_effect", "order", "min", "max", "title", "vanished"]:
             assert col in embed.var.columns, f"Missing column: {col}"
         assert embed.var.shape[0] == embed.X.shape[1]
         assert np.issubdtype(embed.var["reconstruction_effect"].dtype, np.floating)
-        assert np.isfinite(embed.obs["_decoder_log_total"]).all()
+        assert (embed.var["reconstruction_effect"] >= 0).all()
+        assert np.isfinite(embed.obs["drvi_decoder_log_total"]).all()
 
     @pytest.fixture(scope="class")
     def trained_model_outputs_with_stats(self, trained_model_outputs):
         adata, model, embed = trained_model_outputs
-        model.set_latent_dimension_stats(embed)
+        model.set_latent_dimension_and_cell_stats(embed)
         return adata, model, embed
 
     def test_get_effect_of_splits_within_distribution(self, trained_model_outputs_with_stats):
@@ -144,8 +122,8 @@ class TestInterpretabilityMixin:
     ):
         _adata, model, embed = trained_model_outputs_with_stats
         embed_copy = embed.copy()
-        del embed_copy.obs["_decoder_log_total"]
-        with pytest.raises(ValueError, match="_decoder_log_total"):
+        del embed_copy.obs["drvi_decoder_log_total"]
+        with pytest.raises(ValueError, match="drvi_decoder_log_total"):
             model.get_effect_of_splits_out_of_distribution(embed_copy, n_steps=4, n_samples=2)
 
     @pytest.mark.parametrize("directional", [True, False])
@@ -154,7 +132,7 @@ class TestInterpretabilityMixin:
         adata = self._make_test_adata()
         model = self._setup_and_train_model(adata, max_epochs=1, split_aggregation="sum")
         embed = ad.AnnData(model.get_latent_representation(adata), obs=adata.obs.copy())
-        model.set_latent_dimension_stats(embed)
+        model.set_latent_dimension_and_cell_stats(embed)
 
         # n_samples covers every batch, so both calls average over the same combinations
         scores, scores_more_counts = (
