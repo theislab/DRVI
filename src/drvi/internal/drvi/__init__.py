@@ -13,6 +13,7 @@ representation.
 
 from drvi.internal.drvi._base_components import DecoderDRVI
 from drvi.internal.drvi._generative_mixin import SparseLatentMixin
+from drvi.internal.drvi._interpretability_mixin import InterpretabilityMixinPatch
 from drvi.internal.drvi._metrics import LatentStats, StreamingPairwiseMI
 from drvi.internal.drvi._model import DRVI
 from drvi.internal.drvi._module import DRVIModule
@@ -24,6 +25,7 @@ __all__ = [
     "DecoderDRVI",
     "DRVITrainingPlan",
     "SparseLatentMixin",
+    "InterpretabilityMixinPatch",
     "LatentStats",
     "StreamingPairwiseMI",
 ]
