@@ -9,12 +9,9 @@ alias `drvi.model.DRVI`) and use the utilities in {mod}`drvi.utils`.
 
 ## Overview
 
-`drvi.internal.DRVI` subclasses `scvi.external.DRVI` and re-adds a few features kept from earlier
-drvi-py, inheriting everything else unchanged:
+`drvi.internal.DRVI` subclasses `scvi.external.DRVI` and adds a few experimental features on top,
+inheriting everything else unchanged:
 
-- **Residual connections** (`residual=True`) — since `n_hidden` is fixed across hidden layers, skip
-  connections are added between the same-width hidden layers of the encoder and decoder bodies.
-  Requires `n_layers >= 2` to have any effect.
 - **Streaming (online) metrics** (`track_streaming_metrics=True`, the default) — per-epoch latent
   statistics (non-vanished dimension counts) and, when the data was set up with a `labels_key`,
   streaming label/latent mutual-information scores, computed during training and logged to the
@@ -29,6 +26,12 @@ drvi-py, inheriting everything else unchanged:
 - **Gradient scaling** (`gradient_scale`) — multiply the gradient flowing from the decoder heads
   back into the decoder body and encoder by a fixed factor (the forward pass is unchanged); `1.0`
   is a no-op.
+- **Interpretability fixes** — `set_latent_dimension_and_cell_stats` replaces
+  `set_latent_dimension_stats` and makes the out-of-distribution scores more accurate. This will
+  later be merged into scvi-tools.
+
+Residual connections (`residual=True`) are no longer an internal feature: in scvi-tools 1.5.2 they
+are an option of `scvi.external.DRVI` itself, which `drvi.internal.DRVI` inherits.
 
 ## DRVI (internal)
 
@@ -42,7 +45,9 @@ drvi-py, inheriting everything else unchanged:
     internal.DRVI
     internal.drvi.DRVIModule
     internal.drvi.DecoderDRVI
-    internal.drvi.enable_residual
+    internal.drvi.DRVITrainingPlan
+    internal.drvi.SparseLatentMixin
+    internal.drvi.InterpretabilityMixinPatch
     internal.drvi.LatentStats
     internal.drvi.StreamingPairwiseMI
 ```
@@ -62,7 +67,6 @@ model = drvi.internal.DRVI(
     adata,
     n_latent=32,
     n_layers=2,
-    residual=True,  # skip connections between hidden layers
 )
 model.train()
 

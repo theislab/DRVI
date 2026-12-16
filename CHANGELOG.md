@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning][].
 ### Added
 
 - Add `drvi.internal.DRVI`, a developmental (internal-use-only) subclass of `scvi.external.DRVI` that re-adds a few experimental features from earlier drvi-py: streaming (online) training metrics logged per epoch (`track_streaming_metrics`; latent-dimension stats plus label/latent mutual information when a `labels_key` is set), a sparse latent representation (`get_sparse_latent_representation`), gene-subsampled reconstruction for scalable training on very wide panels (`n_genes_to_reconstruct=N`), and gradient scaling from the decoder heads into the decoder body/encoder (`gradient_scale`). It is built on the extension hooks of `scvi.external.DRVI` and its API is unstable and may change or be removed without notice.
+- `drvi.internal.DRVI.set_latent_dimension_and_cell_stats` sets the latent dimension stats in `embed.var` and a per-cell decoder total in `embed.obs["drvi_decoder_log_total"]`.
 
 ### Changed
 
@@ -20,6 +21,10 @@ and this project adheres to [Semantic Versioning][].
 - Require `scvi-tools >= 1.5.2` (was `>= 1.0.4`).
 - Sync the repository with [cookiecutter-scverse](https://github.com/scverse/cookiecutter-scverse) template v0.8.0: GitHub Actions are pinned to immutable commit hashes and audited by [zizmor](https://github.com/zizmorcore/zizmor), the code-style hooks are run through [prek](https://prek.j178.dev/) locally and [autofix.ci](https://autofix.ci/) on pull requests, and `mypy` type checking is now part of the checks (`hatch check types`). See `docs/contributing.md` for the updated developer workflow.
 - The documentation now uses `sphinx-design` instead of `sphinx-tabs`, and takes the shared sphinx extensions from [scverse-misc](https://github.com/scverse/scverse-misc) instead of the vendored `docs/extensions/typed_returns.py`.
+
+### Deprecated
+
+- `drvi.internal.DRVI.set_latent_dimension_stats`; use `set_latent_dimension_and_cell_stats` instead.
 
 ### Removed
 
@@ -30,6 +35,8 @@ and this project adheres to [Semantic Versioning][].
 ### Fixed
 
 - `drvi.utils.port_to_scvi_tools` now guarantees an exact port: a `drvi-py` 0.2.0 - 0.2.8 model is ported when scvi-tools DRVI reproduces it exactly, and a `DRVIPortError` explains why otherwise. It newly supports models without latent splitting (`n_split_latent=1`), `nb_softmax` (`drvi-py <= 0.2.1`) and `split_map@N` models, and carries over the encoder dropout rate.
+- In `drvi.internal.DRVI`, OOD interpretability scores no longer inflate the `add_to_counts` pseudo-count: it is now scaled to a typical cell.
+- In `drvi.internal.DRVI`, OOD interpretability scores are now correct for `split_aggregation="mean"`.
 
 ## [0.2.8] - 2026-10-14
 
