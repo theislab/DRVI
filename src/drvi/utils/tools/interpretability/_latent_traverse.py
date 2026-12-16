@@ -396,7 +396,7 @@ def traverse_latent(
     )
     if "original_dim_id" not in embed.var:
         raise ValueError(
-            'Column "original_dim_id" not found in `embed.var`. Please run `set_latent_dimension_stats` to set vanished status.'
+            'Column "original_dim_id" not found in `embed.var`. Please run `set_latent_dimension_and_cell_stats` to set vanished status.'
         )
 
     traverse_adata = make_traverse_adata(

@@ -17,9 +17,9 @@ def set_latent_dimension_stats(
 ) -> AnnData | None:
     """Set the latent dimension statistics of a DRVI embedding into var of an AnnData.
 
-    This function delegates to the model's :meth:`~drvi.scvi_tools_based.model.base.InterpretabilityMixin.set_latent_dimension_stats`
+    This function delegates to the model's :meth:`~drvi.scvi_tools_based.model.base.InterpretabilityMixin.set_latent_dimension_and_cell_stats`
     method. It is provided for backward compatibility; prefer calling
-    ``model.set_latent_dimension_stats(embed, ...)`` directly.
+    ``model.set_latent_dimension_and_cell_stats(embed, ...)`` directly.
 
     Parameters
     ----------
@@ -61,16 +61,16 @@ def set_latent_dimension_stats(
     >>> latent_adata = model.get_latent_representation(adata, return_anndata=True)
     >>> set_latent_dimension_stats(model, latent_adata, inplace=True)
     >>> # Preferred: call on the model directly
-    >>> model.set_latent_dimension_stats(latent_adata, inplace=True)
+    >>> model.set_latent_dimension_and_cell_stats(latent_adata)
     """
     warnings.warn(
         "drvi.utils.tl.set_latent_dimension_stats is deprecated; "
-        "use model.set_latent_dimension_stats(embed, ...) instead.",
+        "use model.set_latent_dimension_and_cell_stats(embed, ...) instead.",
         category=DeprecationWarning,
         stacklevel=2,
     )
     if not inplace:
         embed = embed.copy()
-    model.set_latent_dimension_stats(embed, vanished_threshold=vanished_threshold)
+    model.set_latent_dimension_and_cell_stats(embed, vanished_threshold=vanished_threshold)
     if not inplace:
         return embed

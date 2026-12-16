@@ -11,7 +11,18 @@ and this project adheres to [Semantic Versioning][].
 ## [Unreleased]
 
 ### Added
+- `model.set_latent_dimension_and_cell_stats` sets the latent dimension stats in `embed.var` and a per-cell decoder total in `embed.obs["drvi_decoder_log_total"]`.
 
+### Deprecated
+- `model.set_latent_dimension_stats`; use `model.set_latent_dimension_and_cell_stats` instead.
+
+### Removed
+- `model.get_reconstruction_effect_of_each_split`.
+
+### Fixed
+- OOD interpretability scores no longer inflate the `add_to_counts` pseudo-count: it is now scaled to a typical cell.
+- OOD interpretability scores are now correct for `split_aggregation="sum"`.
+- IND interpretability scores with `directional=False` now weight cells by the absolute latent value above `skip_threshold`, as in scvi-tools, instead of the signed latent value.
 
 ## [0.2.8] - 2026-10-14
 
