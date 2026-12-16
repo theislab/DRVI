@@ -187,6 +187,8 @@ files = [ "src", "tests" ]
 overrides = [
   # Third-party dependencies without type stubs or a py.typed marker.
   { module = [ "scanpy.*", "scipy.*", "scvi.*", "sklearn.*", "tqdm.*" ], ignore_missing_imports = true },
+  # Copied from scvi-tools, which is not type-checked, and kept as it is there.
+  { module = [ "drvi.internal.drvi._interpretability_mixin" ], ignore_errors = true },
 ]
 
 [tool.pytest]

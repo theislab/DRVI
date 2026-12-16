@@ -3,8 +3,8 @@
 A copy of ``scvi.external.drvi._interpretability_mixin`` (scvi-tools 1.5.2), kept in its
 formatting, with interpretability fixes that are to be merged into scvi-tools.
 
-Once that is merged, remove this file together with its ruff entries in ``pyproject.toml``
-(``format.exclude`` and the ``lint.per-file-ignores`` line).
+Once that is merged, remove this file together with its ruff and mypy entries in
+``pyproject.toml`` (``format.exclude``, the ``lint.per-file-ignores`` line and the mypy override).
 """
 
 from __future__ import annotations
