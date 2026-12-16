@@ -29,6 +29,45 @@ logger = logging.getLogger(__name__)
 class InterpretabilityMixin:
     """Mixin class for interpretability in DRVI model."""
 
+    def _get_norm_of_splits(self, latent: torch.Tensor) -> torch.Tensor:
+        """Reduce latent ``(..., n_latent)`` to L2 norms ``(..., n_split)``."""
+        n_split = self.module.n_split_latent
+        n_latent = latent.shape[-1]
+        return latent.reshape(*latent.shape[:-1], n_split, n_latent // n_split).norm(dim=-1)
+
+    def _get_decoder_log_total(self, generative_outputs: dict) -> torch.Tensor:
+        """Each cell's total decoder output before the softmax, in log space, ``(n_cells,)``."""
+        unaggregated_params = generative_outputs[MODULE_KEYS.PX_UNAGGREGATED_PARAMS_KEY]["mean"]
+        if self.module.split_aggregation == "logsumexp":
+            return torch.logsumexp(unaggregated_params, dim=[-2, -1])
+        elif self.module.split_aggregation == "sum":
+            # "sum" aggregation averages the splits
+            return torch.logsumexp(unaggregated_params.mean(dim=-2), dim=-1)
+        else:
+            raise NotImplementedError("Only logsumexp and sum aggregations are supported for now.")
+
+    def _get_direct_effect_of_latent_splits(self, generative_outputs: dict, add_to_counts: float) -> torch.Tensor:
+        """Per-split, per-gene effect ``(n_cells, n_splits, n_genes)`` from the decoder params."""
+        # n_samples x n_splits x n_genes
+        unaggregated_params = generative_outputs[MODULE_KEYS.PX_UNAGGREGATED_PARAMS_KEY]["mean"]
+        if self.module.split_aggregation == "logsumexp":
+            # The formula for the effect in this case uses softmax. Note: softmax(x) == softmax(x + c) for any constant c
+            # So we can ignore library size normalization and -log(K) stabilization in logsumexp aggregation.
+            # But the constant we add (add_to_counts) depends on the total decoder effects.
+            # We assume add_to_counts is added to each gene of a cell with total counts of 1e6.
+            decoder_log_total = self._get_decoder_log_total(generative_outputs)
+            log_add_to_counts = decoder_log_total + np.log(add_to_counts / 1e6)
+            log_mean_params = torch.cat(
+                [unaggregated_params, log_add_to_counts[:, None, None].expand_as(unaggregated_params[:, :1])],
+                dim=-2,
+            )  # n_samples x (n_splits + 1) x n_genes
+            return -torch.log(1 - F.softmax(log_mean_params, dim=-2)[:, :-1, :])
+        elif self.module.split_aggregation == "sum":
+            # TODO: consider library size for the sum aggregation case.
+            return torch.abs(unaggregated_params)
+        else:
+            raise NotImplementedError("Only logsumexp and sum aggregations are supported for now.")
+
     @torch.inference_mode()
     def iterate_on_effect_of_splits_within_distribution(
         self,
@@ -70,8 +109,6 @@ class InterpretabilityMixin:
             (or ``(n_cells, 2, n_splits, n_genes)`` if directional).
         latent
             Posterior-mean latent for the minibatch, ``(n_cells, n_latent)``.
-        decoder_log_total
-            Each cell's total decoder output before the softmax, in log space, ``(n_cells,)``.
 
         Notes
         -----
@@ -88,30 +125,8 @@ class InterpretabilityMixin:
             **kwargs,
         ):
             latent = inference_outputs[MODULE_KEYS.QZM_KEY]  # n_samples x n_splits (n_splits == n_latent_dims)
-
-            if self.module.split_aggregation == "logsumexp":
-                # The formula for the effect in this case uses softmax. Note: softmax(x) == softmax(x + c) for any constant c
-                # So we can ignore library size normalization and -log(K) stabilization in logsumexp aggregation.
-                # But the constant we add (add_to_counts) depends on the total decoder effects.
-                # We assume add_to_counts is added to each gene of a cell with total counts of 1e6.
-                log_mean_params = generative_outputs[MODULE_KEYS.PX_UNAGGREGATED_PARAMS_KEY][
-                    "mean"
-                ]  # n_samples x n_splits x n_genes
-                decoder_log_total = torch.logsumexp(log_mean_params, dim=[-2, -1])
-                log_add_to_counts = decoder_log_total + np.log(add_to_counts / 1e6)
-                log_mean_params = torch.cat(
-                    [log_mean_params, log_add_to_counts.reshape(-1, 1, 1).expand(-1, -1, log_mean_params.shape[-1])],
-                    dim=-2,
-                )  # n_samples x (n_splits + 1) x n_genes
-                effect_tensor = -torch.log(1 - F.softmax(log_mean_params, dim=-2)[:, :-1, :])
-            elif self.module.split_aggregation == "sum":
-                # TODO: consider library size for the sum aggregation case.
-                unaggregated_params = generative_outputs[MODULE_KEYS.PX_UNAGGREGATED_PARAMS_KEY]["mean"]
-                # "sum" aggregation averages the splits
-                decoder_log_total = torch.logsumexp(unaggregated_params.mean(dim=-2), dim=-1)
-                effect_tensor = torch.abs(unaggregated_params)
-            else:
-                raise NotImplementedError("Only logsumexp and sum aggregations are supported for now.")
+            # n_samples x n_splits x n_genes
+            effect_tensor = self._get_direct_effect_of_latent_splits(generative_outputs, add_to_counts)
 
             if directional:
                 pos_mask = (latent > 0).float().unsqueeze(-1)
@@ -124,7 +139,7 @@ class InterpretabilityMixin:
                     dim=1,
                 )  # n_samples x 2 x n_splits x n_genes
 
-            yield effect_tensor, latent, decoder_log_total
+            yield effect_tensor, latent
 
     @torch.inference_mode()
     def set_latent_dimension_and_cell_stats(
@@ -192,12 +207,13 @@ class InterpretabilityMixin:
 
         reconstruction_effect = 0.0
         decoder_log_total = []
-        for effect_tensor, _latent, decoder_log_total_batch in self.iterate_on_effect_of_splits_within_distribution(
-            adata=adata, datamodule=datamodule, directional=False
+        for _inference_outputs, generative_outputs, _losses in self.iterate_on_ae_output(
+            adata=adata, datamodule=datamodule, deterministic=True
         ):
             # effect_tensor: n_samples x n_splits x n_genes
+            effect_tensor = self._get_direct_effect_of_latent_splits(generative_outputs, add_to_counts=1.0)
             reconstruction_effect = reconstruction_effect + effect_tensor.sum(dim=-1).sum(dim=0).cpu()
-            decoder_log_total.append(decoder_log_total_batch.cpu())
+            decoder_log_total.append(self._get_decoder_log_total(generative_outputs).cpu())
 
         embed.obs["drvi_decoder_log_total"] = torch.cat(decoder_log_total).numpy(force=True)
         embed.var["reconstruction_effect"] = 0.0
@@ -338,7 +354,7 @@ class InterpretabilityMixin:
         elif isinstance(aggregations, str):
             aggregations = [aggregations]
         store = {}
-        for i, (effect_tensor, latent, _total) in enumerate(
+        for i, (effect_tensor, latent) in enumerate(
             self.iterate_on_effect_of_splits_within_distribution(
                 adata=adata,
                 datamodule=datamodule,
@@ -367,7 +383,9 @@ class InterpretabilityMixin:
                             dim=1,
                         ).unsqueeze(-1)  # n_samples x 2 x n_latent_dims x 1
                     else:
-                        weights = latent.unsqueeze(-1)  # n_samples x n_latent_dims x 1
+                        # weighting based on norm of each split (abs when n_split == n_latent)
+                        weights = self._get_norm_of_splits(latent).unsqueeze(-1)  # n_samples x n_splits x 1
+                        weights = weights.clamp(min=skip_threshold) - skip_threshold
                     if aggregation == "exp_weighted_mean":
                         weights = torch.exp(weights) - 1.0
                     # Calculate weighted mean

@@ -110,6 +110,29 @@ class TestInterpretabilityMixin:
         result_nd = model.get_effect_of_splits_within_distribution(adata=adata, aggregations="max", directional=False)
         assert result_nd["max"].shape == (n_splits, n_genes)
 
+    @pytest.mark.parametrize("skip_threshold", [0.0, 1.0])
+    def test_get_effect_of_splits_within_distribution_non_directional_weights(
+        self, trained_model_outputs_with_stats, skip_threshold
+    ):
+        """Non-directional weighted means use non-negative weights, so they stay within [0, max effect]."""
+        adata, model, _embed = trained_model_outputs_with_stats
+        result = model.get_effect_of_splits_within_distribution(
+            adata=adata, directional=False, skip_threshold=skip_threshold
+        )
+        for key in ["linear_weighted_mean", "exp_weighted_mean"]:
+            assert (result[key] >= 0).all()
+            assert (result[key] <= result["max"] + 1e-5).all()
+
+        # the absolute latent value is the sum of the two directional weights
+        directional = model.get_effect_of_splits_within_distribution(
+            adata=adata, directional=True, aggregations="linear_weighted_mean", skip_threshold=skip_threshold
+        )["linear_weighted_mean"]
+        latent = model.get_latent_representation(adata)
+        sum_weights = np.stack([np.clip(latent - skip_threshold, 0, None), np.clip(-latent - skip_threshold, 0, None)])
+        sum_weights = sum_weights.sum(axis=1)[..., None]  # 2 x n_latent x 1
+        expected = (directional * np.maximum(sum_weights, 1.0)).sum(axis=0) / np.maximum(sum_weights.sum(axis=0), 1.0)
+        np.testing.assert_allclose(result["linear_weighted_mean"], expected, rtol=1e-4, atol=1e-6)
+
     def test_get_effect_of_splits_out_of_distribution(self, trained_model_outputs_with_stats):
         adata, model, embed = trained_model_outputs_with_stats
         result = model.get_effect_of_splits_out_of_distribution(embed, n_steps=4, n_samples=2, directional=True)
