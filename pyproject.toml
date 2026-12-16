@@ -143,6 +143,8 @@ line-length = 120
 src = [ "src" ]
 extend-include = [ "*.ipynb" ]
 format.docstring-code-format = true
+# copied from scvi-tools and kept in its formatting, so that it stays diffable against it
+format.exclude = [ "src/drvi/internal/drvi/_interpretability_mixin.py" ]
 lint.select = [
   "B",      # flake8-bugbear
   "BLE",    # flake8-blind-except
@@ -176,6 +178,7 @@ lint.ignore = [
 ]
 lint.per-file-ignores."*/__init__.py" = [ "F401" ]
 lint.per-file-ignores."docs/*" = [ "I" ]
+lint.per-file-ignores."src/drvi/internal/drvi/_interpretability_mixin.py" = [ "I" ]
 lint.per-file-ignores."tests/*" = [ "D" ]
 lint.pydocstyle.convention = "numpy"
 
