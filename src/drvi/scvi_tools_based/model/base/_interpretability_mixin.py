@@ -3,6 +3,7 @@ from __future__ import annotations
 import inspect
 import itertools
 import logging
+import warnings
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -27,6 +28,45 @@ logger = logging.getLogger(__name__)
 
 class InterpretabilityMixin:
     """Mixin class for interpretability in DRVI model."""
+
+    def _get_norm_of_splits(self, latent: torch.Tensor) -> torch.Tensor:
+        """Reduce latent ``(..., n_latent)`` to L2 norms ``(..., n_split)``."""
+        n_split = self.module.n_split_latent
+        n_latent = latent.shape[-1]
+        return latent.reshape(*latent.shape[:-1], n_split, n_latent // n_split).norm(dim=-1)
+
+    def _get_decoder_log_total(self, generative_outputs: dict) -> torch.Tensor:
+        """Each cell's total decoder output before the softmax, in log space, ``(n_cells,)``."""
+        unaggregated_params = generative_outputs[MODULE_KEYS.PX_UNAGGREGATED_PARAMS_KEY]["mean"]
+        if self.module.split_aggregation == "logsumexp":
+            return torch.logsumexp(unaggregated_params, dim=[-2, -1])
+        elif self.module.split_aggregation == "sum":
+            # "sum" aggregation averages the splits
+            return torch.logsumexp(unaggregated_params.mean(dim=-2), dim=-1)
+        else:
+            raise NotImplementedError("Only logsumexp and sum aggregations are supported for now.")
+
+    def _get_direct_effect_of_latent_splits(self, generative_outputs: dict, add_to_counts: float) -> torch.Tensor:
+        """Per-split, per-gene effect ``(n_cells, n_splits, n_genes)`` from the decoder params."""
+        # n_samples x n_splits x n_genes
+        unaggregated_params = generative_outputs[MODULE_KEYS.PX_UNAGGREGATED_PARAMS_KEY]["mean"]
+        if self.module.split_aggregation == "logsumexp":
+            # The formula for the effect in this case uses softmax. Note: softmax(x) == softmax(x + c) for any constant c
+            # So we can ignore library size normalization and -log(K) stabilization in logsumexp aggregation.
+            # But the constant we add (add_to_counts) depends on the total decoder effects.
+            # We assume add_to_counts is added to each gene of a cell with total counts of 1e6.
+            decoder_log_total = self._get_decoder_log_total(generative_outputs)
+            log_add_to_counts = decoder_log_total + np.log(add_to_counts / 1e6)
+            log_mean_params = torch.cat(
+                [unaggregated_params, log_add_to_counts[:, None, None].expand_as(unaggregated_params[:, :1])],
+                dim=-2,
+            )  # n_samples x (n_splits + 1) x n_genes
+            return -torch.log(1 - F.softmax(log_mean_params, dim=-2)[:, :-1, :])
+        elif self.module.split_aggregation == "sum":
+            # TODO: consider library size for the sum aggregation case.
+            return torch.abs(unaggregated_params)
+        else:
+            raise NotImplementedError("Only logsumexp and sum aggregations are supported for now.")
 
     @torch.inference_mode()
     def iterate_on_effect_of_splits_within_distribution(
@@ -62,10 +102,13 @@ class InterpretabilityMixin:
         **kwargs
             Additional keyword arguments for the `iterate_on_ae_output` method.
 
-        Returns
-        -------
-        Generator[np.ndarray]
-            Generator of maximum effect of each split on the reconstructed expression params.
+        Yields
+        ------
+        effect_tensor
+            Effect of each split on each gene, ``(n_cells, n_splits, n_genes)``
+            (or ``(n_cells, 2, n_splits, n_genes)`` if directional).
+        latent
+            Posterior-mean latent for the minibatch, ``(n_cells, n_latent)``.
 
         Notes
         -----
@@ -82,27 +125,8 @@ class InterpretabilityMixin:
             **kwargs,
         ):
             latent = inference_outputs[MODULE_KEYS.QZM_KEY]  # n_samples x n_splits (n_splits == n_latent_dims)
-
-            if self.module.split_aggregation == "logsumexp":
-                # The formula for the effect in this case uses softmax. Note: softmax(x) == softmax(x + c) for any constant c
-                # So we can ignore library size normalization and -log(K) stabilization in logsumexp aggregation.
-                # But the constant we add (add_to_counts) depends on the total decoder effects.
-                # We assume add_to_counts is added to each gene of a cell with total counts of 1e6.
-                log_mean_params = generative_outputs[MODULE_KEYS.PX_UNAGGREGATED_PARAMS_KEY][
-                    "mean"
-                ]  # n_samples x n_splits x n_genes
-                total_effect_per_cell = torch.logsumexp(log_mean_params, dim=[-2, -1])
-                log_add_to_counts = total_effect_per_cell + np.log(add_to_counts / 1e6)
-                log_mean_params = torch.cat(
-                    [log_mean_params, log_add_to_counts.reshape(-1, 1, 1).expand(-1, -1, log_mean_params.shape[-1])],
-                    dim=-2,
-                )  # n_samples x (n_splits + 1) x n_genes
-                effect_tensor = -torch.log(1 - F.softmax(log_mean_params, dim=-2)[:, :-1, :])
-            elif self.module.split_aggregation == "sum":
-                # TODO: consider library size for the sum aggregation case.
-                effect_tensor = torch.abs(generative_outputs[MODULE_KEYS.PX_UNAGGREGATED_PARAMS_KEY]["mean"])
-            else:
-                raise NotImplementedError("Only logsumexp and sum aggregations are supported for now.")
+            # n_samples x n_splits x n_genes
+            effect_tensor = self._get_direct_effect_of_latent_splits(generative_outputs, add_to_counts)
 
             if directional:
                 pos_mask = (latent > 0).float().unsqueeze(-1)
@@ -118,110 +142,18 @@ class InterpretabilityMixin:
             yield effect_tensor, latent
 
     @torch.inference_mode()
-    def get_reconstruction_effect_of_each_split(
-        self,
-        adata: AnnData | None = None,
-        datamodule: LightningDataModule | None = None,
-        add_to_counts: float = 1.0,
-        aggregate_over_cells: bool = True,
-        deterministic: bool = True,
-        directional: bool = False,
-        **kwargs: Any,
-    ) -> np.ndarray:
-        """Return the effect of each split on the reconstructed expression per sample.
-
-        This method analyzes how different model splits contribute to the
-        reconstruction of gene expression values.
-
-        Parameters
-        ----------
-        adata
-            AnnData object with equivalent structure to initial AnnData.
-            If None, defaults to the AnnData object used to initialize the model.
-        datamodule
-            LightningDataModule object with equivalent structure to initial AnnData. adata will be ignored if datamodule is provided.
-        add_to_counts
-            Value to add to the counts before computing the logarithm.
-            Used for numerical stability in log-space calculations.
-        aggregate_over_cells
-            Whether to aggregate the effect over cells and return a value per dimension.
-            If False, returns per-cell effects.
-        deterministic
-            Makes model fully deterministic (e.g., no sampling in the bottleneck).
-        directional
-            Whether to consider the directional effect of each split.
-        **kwargs
-            Additional keyword arguments for the `iterate_on_ae_output` method.
-
-        Returns
-        -------
-        np.ndarray
-            Effect of each split on reconstruction.
-            Shape depends on aggregate_over_cells and directional:
-            - If True and directional=False: (n_splits,) - aggregated effects per split
-            - If True and directional=True: (2, n_splits) - aggregated effects per split for positive and negative values
-            - If False and directional=False: (n_cells, n_splits) - per-cell effects per split
-            - If False and directional=True: (n_cells, 2, n_splits) - per-cell effects per split for positive and negative values
-
-        Notes
-        -----
-        This method computes the contribution of each model split to the
-        reconstruction. The calculation depends on the model's split_aggregation:
-
-        - "logsumexp": Uses log-space softmax aggregation
-        - "sum": Uses absolute value summation
-
-        The effect is computed by analyzing how each split contributes to
-        the final reconstruction parameters.
-
-        Examples
-        --------
-        >>> # Get aggregated effects across all cells
-        >>> effects = model.get_reconstruction_effect_of_each_split()
-        >>> print(effects.shape)  # (n_splits,)
-        >>> print("Effect of each split:", effects)
-        >>> # Get per-cell effects
-        >>> cell_effects = model.get_reconstruction_effect_of_each_split(aggregate_over_cells=False)
-        >>> print(cell_effects.shape)  # (n_cells, n_splits)
-        """
-        store = None if aggregate_over_cells else []
-
-        for effect_tensor, _latent in self.iterate_on_effect_of_splits_within_distribution(
-            adata=adata,
-            datamodule=datamodule,
-            add_to_counts=add_to_counts,
-            deterministic=deterministic,
-            directional=directional,
-            **kwargs,
-        ):
-            # effect_tensor: n_samples x n_splits x n_genes or n_samples x 2 x n_splits x n_genes if directional
-            effect_share = effect_tensor.sum(dim=-1)  # n_samples x n_splits or n_samples x 2 x n_splits
-            effect_share = effect_share.detach().cpu()
-
-            if aggregate_over_cells:
-                effect_share = effect_share.sum(dim=0).to_dense()
-                store = effect_share if store is None else store + effect_share
-            else:
-                store.append(effect_share)
-
-        if aggregate_over_cells:
-            return store.numpy(force=True)
-        else:
-            return torch.cat(store, dim=0).numpy(force=True)
-
-    @torch.inference_mode()
-    def set_latent_dimension_stats(
+    def set_latent_dimension_and_cell_stats(
         self,
         embed: AnnData,
         adata: AnnData | None = None,
         datamodule: LightningDataModule | None = None,
         vanished_threshold: float = 0.5,
-    ) -> AnnData | None:
-        """Set the latent dimension statistics of a DRVI embedding into var of an AnnData.
+    ) -> None:
+        """Set the latent dimension and cell statistics of a DRVI embedding into an AnnData.
 
-        Computes and stores various statistics for each latent dimension in the
-        embedding AnnData object: reconstruction effects, ordering, and basic
-        statistical measures (mean, std, min, max) for each dimension.
+        Passes the data through the model once and stores statistics for each latent
+        dimension in `embed.var` (reconstruction effects, ordering, and mean, std, min, max)
+        and for each cell in `embed.obs` (the size of the decoder output).
 
         Parameters
         ----------
@@ -229,10 +161,11 @@ class InterpretabilityMixin:
             AnnData object containing the latent representation (embedding) of the model.
             The latent dimensions should be in the `.X` attribute.
         adata
-            AnnData object with equivalent structure to initial AnnData.
+            AnnData object with equivalent structure to initial AnnData, with the same cells as `embed`.
             If None, defaults to the AnnData object used to initialize the model.
         datamodule
-            LightningDataModule object with equivalent structure to initial AnnData. adata will be ignored if
+            LightningDataModule object with equivalent structure to initial AnnData, with the same cells as `embed`.
+            adata will be ignored if datamodule is provided.
         vanished_threshold
             Threshold for determining if a latent dimension has "vanished" (become inactive).
             Dimensions with max absolute values below this threshold are marked as vanished.
@@ -258,18 +191,34 @@ class InterpretabilityMixin:
         - `vanished_positive_direction`: Dimension is "vanished" in the + direction if max < threshold.
         - `vanished_negative_direction`: Dimension is "vanished" in the - direction if min > -threshold.
 
+        The following column is added to `embed.obs`:
+
+        - `drvi_decoder_log_total`: Each cell's total decoder output before the softmax, in log space.
+          Used by :meth:`get_effect_of_splits_out_of_distribution` as the reference cell size.
+
         Examples
         --------
         >>> latent_adata = model.get_latent_representation(adata, return_anndata=True)
-        >>> model.set_latent_dimension_stats(latent_adata)
+        >>> model.set_latent_dimension_and_cell_stats(latent_adata)
         >>> print(latent_adata.var[["order", "reconstruction_effect", "vanished"]].head())
         """
         if "original_dim_id" not in embed.var:
             embed.var["original_dim_id"] = np.arange(embed.var.shape[0])
 
+        reconstruction_effect = 0.0
+        decoder_log_total = []
+        for _inference_outputs, generative_outputs, _losses in self.iterate_on_ae_output(
+            adata=adata, datamodule=datamodule, deterministic=True
+        ):
+            # effect_tensor: n_samples x n_splits x n_genes
+            effect_tensor = self._get_direct_effect_of_latent_splits(generative_outputs, add_to_counts=1.0)
+            reconstruction_effect = reconstruction_effect + effect_tensor.sum(dim=-1).sum(dim=0).cpu()
+            decoder_log_total.append(self._get_decoder_log_total(generative_outputs).cpu())
+
+        embed.obs["drvi_decoder_log_total"] = torch.cat(decoder_log_total).numpy(force=True)
         embed.var["reconstruction_effect"] = 0.0
         embed.var.loc[embed.var.sort_values("original_dim_id").index, "reconstruction_effect"] = (
-            self.get_reconstruction_effect_of_each_split(adata=adata, datamodule=datamodule)
+            reconstruction_effect.numpy(force=True)
         )
         embed.var["order"] = (-embed.var["reconstruction_effect"]).argsort().argsort()
 
@@ -288,6 +237,31 @@ class InterpretabilityMixin:
         embed.var["vanished"] = embed.var["max_value"] < vanished_threshold
         embed.var["vanished_positive_direction"] = embed.var["max"] < vanished_threshold
         embed.var["vanished_negative_direction"] = embed.var["min"] > -vanished_threshold
+
+    def set_latent_dimension_stats(
+        self,
+        embed: AnnData,
+        adata: AnnData | None = None,
+        datamodule: LightningDataModule | None = None,
+        vanished_threshold: float = 0.5,
+    ) -> None:
+        """Set the latent dimension statistics of a DRVI embedding into var of an AnnData.
+
+        Deprecated: use :meth:`set_latent_dimension_and_cell_stats` instead.
+
+        Delegates to :meth:`set_latent_dimension_and_cell_stats`, which computes the latent dimension
+        statistics (`embed.var`) together with the per-cell statistics (`embed.obs`) in one
+        pass over the data. See there for the parameters and the columns that are set.
+        """
+        warnings.warn(
+            "model.set_latent_dimension_stats is deprecated; "
+            "use model.set_latent_dimension_and_cell_stats(embed, ...) instead.",
+            category=DeprecationWarning,
+            stacklevel=2,
+        )
+        self.set_latent_dimension_and_cell_stats(
+            embed, adata=adata, datamodule=datamodule, vanished_threshold=vanished_threshold
+        )
 
     @torch.inference_mode()
     def get_effect_of_splits_within_distribution(
@@ -409,7 +383,9 @@ class InterpretabilityMixin:
                             dim=1,
                         ).unsqueeze(-1)  # n_samples x 2 x n_latent_dims x 1
                     else:
-                        weights = latent.unsqueeze(-1)  # n_samples x n_latent_dims x 1
+                        # weighting based on norm of each split (abs when n_split == n_latent)
+                        weights = self._get_norm_of_splits(latent).unsqueeze(-1)  # n_samples x n_splits x 1
+                        weights = weights.clamp(min=skip_threshold) - skip_threshold
                     if aggregation == "exp_weighted_mean":
                         weights = torch.exp(weights) - 1.0
                     # Calculate weighted mean
@@ -452,14 +428,16 @@ class InterpretabilityMixin:
         Parameters
         ----------
         embed
-            AnnData object containing latent dimension statistics in `.var`.
-            Must have columns: `original_dim_id`, `min`, `max`.
+            AnnData object containing latent dimension and cell statistics in `.var` and `.obs`.
+            Must have columns `original_dim_id`, `min`, `max` in `.var` and `drvi_decoder_log_total` in `.obs`,
+            as set by :meth:`set_latent_dimension_and_cell_stats`.
         n_steps
             Number of steps in the traversal. Must be even (half negative, half positive).
         n_samples
             Number of samples to generate for each step.
         add_to_counts
-            Small value added to counts to avoid log(0) issues in log-space calculations.
+            Pseudo-count, per 1e6 counts of a typical cell (the median of `embed.obs["drvi_decoder_log_total"]`),
+            folded into LFC calculations to avoid log(0) issues in log-space calculations.
         directional
             Whether to consider the directional effect of each split.
         batch_size
@@ -472,10 +450,22 @@ class InterpretabilityMixin:
             - "min_possible": (n_splits, n_genes) or (2, n_splits, n_genes) min possible LFC effects
             - "max_possible": (n_splits, n_genes) or (2, n_splits, n_genes) max possible LFC effects
             - "combined": (n_splits, n_genes) or (2, n_splits, n_genes) combined multiplicative effects
+
+        Notes
+        -----
+        With `split_aggregation="sum"`, log(mu) is the average of the splits, so the LFC is
+        `(max f_i - min f_i) / n_splits` regardless of the other factors and `add_to_counts`:
+        `max_possible` and `min_possible` coincide and `combined` is the squared LFC.
         """
         assert n_steps % 2 == 0, "n_steps must be even"
         dim_mins = np.minimum(embed.var["min"].values, 0.0)
         dim_maxs = np.maximum(embed.var["max"].values, 0.0)
+        if "drvi_decoder_log_total" not in embed.obs:
+            raise ValueError(
+                "`embed.obs` has no `drvi_decoder_log_total`; run `set_latent_dimension_and_cell_stats` first."
+            )
+        # We assume to add add_to_counts counts out of 1e6 counts of a typical cell to each gene
+        log_add_to_counts = np.median(embed.obs["drvi_decoder_log_total"]) + np.log(add_to_counts / 1e6)
 
         n_batch = self.summary_stats.n_batch
         n_cat_total = [n_batch] + self._get_n_cats_per_cov()
@@ -526,29 +516,24 @@ class InterpretabilityMixin:
                 directional_max_per_split = effect_tensors.amax(dim=1)  # 2 x n_splits x n_genes
             else:
                 directional_max_per_split = max_per_split  # n_splits x n_genes
-            # We assume to add add_to_counts counts out of 1e6 counts to max_possible effect for each gene
-            log_add_to_counts = torch.logsumexp(max_per_split, dim=[0, 1]) + np.log(add_to_counts / 1e6)
-            # Next two vars are log(sum_j(exp(z_j_min))) and log(sum_j(exp(z_j_max)))
-            lse_min = torch.logsumexp(
-                torch.cat([min_per_split, log_add_to_counts.reshape(1, 1).expand(1, min_per_split.shape[1])], dim=0),
-                dim=0,
-                keepdim=True,
-            )  # 1 x n_genes
-            lse_max = torch.logsumexp(
-                torch.cat([max_per_split, log_add_to_counts.reshape(1, 1).expand(1, max_per_split.shape[1])], dim=0),
-                dim=0,
-                keepdim=True,
-            )  # 1 x n_genes
-            # Now we calculate effects
-            # max_possible LFC = log(sum_j(exp(z_j_min)) - exp(z_i_min) + exp(z_i_max)) - log(sum_j(exp(z_j_min)))
-            max_possible = (
-                torch.log(torch.exp(lse_min) - torch.exp(min_per_split) + torch.exp(directional_max_per_split))
-                - lse_min  # == torch.log(torch.exp(lse_min) - torch.exp(min_per_split) + torch.exp(min_per_split))
-            )
-            # min_possible LFC = log(sum_j(exp(z_j_max))) - log(sum_j(exp(z_j_max)) - exp(z_i_max) + exp(z_i_min))
-            min_possible = torch.log(
-                torch.exp(lse_max) - torch.exp(max_per_split) + torch.exp(directional_max_per_split)
-            ) - torch.log(torch.exp(lse_max) - torch.exp(max_per_split) + torch.exp(min_per_split))
+            if self.module.split_aggregation == "sum":
+                # log(mu) is the average of the splits: the LFC does not depend on other factors
+                max_possible = min_possible = (directional_max_per_split - min_per_split) / self.module.n_split_latent
+            else:
+                background = min_per_split.new_tensor(log_add_to_counts)
+                # Next two vars are log(sum_j(exp(z_j_min))) and log(sum_j(exp(z_j_max)))
+                lse_min = torch.logaddexp(min_per_split.logsumexp(dim=0, keepdim=True), background)  # 1 x n_genes
+                lse_max = torch.logaddexp(max_per_split.logsumexp(dim=0, keepdim=True), background)  # 1 x n_genes
+                # Now we calculate effects
+                # max_possible LFC = log(sum_j(exp(z_j_min)) - exp(z_i_min) + exp(z_i_max)) - log(sum_j(exp(z_j_min)))
+                max_possible = (
+                    torch.log(torch.exp(lse_min) - torch.exp(min_per_split) + torch.exp(directional_max_per_split))
+                    - lse_min  # == torch.log(torch.exp(lse_min) - torch.exp(min_per_split) + torch.exp(min_per_split))
+                )
+                # min_possible LFC = log(sum_j(exp(z_j_max))) - log(sum_j(exp(z_j_max)) - exp(z_i_max) + exp(z_i_min))
+                min_possible = torch.log(
+                    torch.exp(lse_max) - torch.exp(max_per_split) + torch.exp(directional_max_per_split)
+                ) - torch.log(torch.exp(lse_max) - torch.exp(max_per_split) + torch.exp(min_per_split))
             # Add multiplicative combined effect
             combined = max_possible * min_possible
 
@@ -587,8 +572,9 @@ class InterpretabilityMixin:
         Parameters
         ----------
         embed : AnnData
-            AnnData object containing latent dimension statistics in `.var`.
-            Must have columns: `original_dim_id`, `min`, `max`.
+            AnnData object containing latent dimension and cell statistics.
+            Must have columns `original_dim_id`, `min`, `max` in `.var` and, for OOD methods,
+            `drvi_decoder_log_total` in `.obs` (see `set_latent_dimension_and_cell_stats`).
         methods : str or Sequence[str], optional
             Options are:
             - "ALL": all methods are used

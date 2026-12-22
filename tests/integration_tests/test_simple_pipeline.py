@@ -84,7 +84,7 @@ class TestSimplePipelineOfTrainingAndInterpretability:
         model.train(accelerator="cpu", max_epochs=100)
         embed = ad.AnnData(model.get_latent_representation(), obs=adata.obs)
 
-        drvi.utils.tl.set_latent_dimension_stats(model, embed)
+        model.set_latent_dimension_and_cell_stats(embed)
 
         traverse_adata = drvi.utils.tl.traverse_latent(model, embed, n_samples=2, max_noise_std=0.0)
         drvi.utils.tl.calculate_differential_vars(traverse_adata)
