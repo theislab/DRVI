@@ -12,10 +12,12 @@ import numpy as np
 import pandas as pd
 import pytest
 import torch
+from packaging.version import Version
 
+import drvi
 from drvi.model import DRVI
 from drvi.utils import port_to_scvi_tools
-from drvi.utils.porting import DRVIPorter, DRVIPortError
+from drvi.utils.porting import _MIGRATION_CHAIN, DRVIPorter, DRVIPortError
 
 
 def _make_adata(n=200, g=50, seed=0):
@@ -49,6 +51,15 @@ def _train_and_save(tmp_path, name, **model_kwargs):
 def _load_sd(model_dir):
     ckpt = torch.load(f"{model_dir}/model.pt", map_location="cpu", weights_only=False)
     return ckpt["model_state_dict"], ckpt["attr_dict"], list(ckpt["var_names"])
+
+
+def _resave_as_version(src, dest_dir, version):
+    """Copy the checkpoint in ``src`` to ``dest_dir``, recorded as saved by drvi-py ``version``."""
+    ckpt = torch.load(f"{src}/model.pt", map_location="cpu", weights_only=False)
+    ckpt["attr_dict"]["registry_"]["drvi_version"] = version
+    dest_dir.mkdir()
+    torch.save(ckpt, dest_dir / "model.pt")
+    return str(dest_dir)
 
 
 class TestPortToScviTools:
@@ -223,6 +234,34 @@ class TestPortToScviTools:
         torch.save(bad3, bad3_dir / "model.pt")
         with pytest.raises(DRVIPortError, match="decoder dropout"):
             port_to_scvi_tools(str(bad3_dir))
+
+
+class TestSavedVersion:
+    """The version chain must reach scvi-tools from every drvi-py release, including this one."""
+
+    def test_migration_chain_covers_installed_version(self):
+        # Fails when a release bumps the package version without moving the chain's last drvi-py hop.
+        last = max(Version(hop[1]) for hop in _MIGRATION_CHAIN if len(hop) == 4 and hop[0] == "drvi")
+        assert Version(drvi.__version__) <= last
+
+    @pytest.mark.parametrize("version", ["0.2.2", "0.2.8", "0.2.9"])
+    def test_port_does_not_depend_on_patch_version(self, tmp_path, version):
+        src = _train_and_save(tmp_path, "src_version")
+        expected_sd, expected_attr, _ = _load_sd(port_to_scvi_tools(src))
+
+        resaved = _resave_as_version(src, tmp_path / f"saved_by_{version}", version)
+        new_sd, new_attr, _ = _load_sd(port_to_scvi_tools(resaved))
+
+        assert new_attr["init_params_"] == expected_attr["init_params_"]
+        assert new_sd.keys() == expected_sd.keys()
+        assert all(torch.equal(new_sd[k], expected_sd[k]) for k in new_sd)
+
+    def test_raises_on_newer_version(self, tmp_path):
+        """A checkpoint newer than the chain must raise, not skip the migrations."""
+        src = _train_and_save(tmp_path, "src_newer")
+        newer = _resave_as_version(src, tmp_path / "saved_by_newer", "0.2.99")
+        with pytest.raises(DRVIPortError, match="newer than this porter knows"):
+            port_to_scvi_tools(newer)
 
 
 class TestActivationCoverage:
