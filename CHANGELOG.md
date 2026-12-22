@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning][].
 [keep a changelog]: https://keepachangelog.com/en/1.0.0/
 [semantic versioning]: https://semver.org/spec/v2.0.0.html
 
-## [Unreleased]
+## [0.2.9] - 2026-12-22
 
 ### Added
 - `model.set_latent_dimension_and_cell_stats` sets the latent dimension stats in `embed.var` and a per-cell decoder total in `embed.obs["drvi_decoder_log_total"]`.
@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning][].
 - OOD interpretability scores no longer inflate the `add_to_counts` pseudo-count: it is now scaled to a typical cell.
 - OOD interpretability scores are now correct for `split_aggregation="sum"`.
 - IND interpretability scores with `directional=False` now weight cells by the absolute latent value above `skip_threshold`, as in scvi-tools, instead of the signed latent value.
+- `drvi.utils.port_to_scvi_tools` ports models saved with drvi-py 0.2.9, and raises a `DRVIPortError` for a model saved with a newer drvi-py instead of skipping the migration.
 
 ## [0.2.8] - 2026-10-14
 
