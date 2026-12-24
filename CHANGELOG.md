@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning][].
 - OOD interpretability scores are now correct for `split_aggregation="sum"`.
 - IND interpretability scores with `directional=False` now weight cells by the absolute latent value above `skip_threshold`, as in scvi-tools, instead of the signed latent value.
 - `drvi.utils.port_to_scvi_tools` ports models saved with drvi-py 0.2.9, and raises a `DRVIPortError` for a model saved with a newer drvi-py instead of skipping the migration.
+- `import drvi` no longer fails with scikit-learn >= 1.10 (`ImportError: cannot import name 'entropy' from 'sklearn.metrics.cluster'`).
 
 ## [0.2.8] - 2026-10-14
 
