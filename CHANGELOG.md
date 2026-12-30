@@ -37,7 +37,7 @@ and this project adheres to [Semantic Versioning][].
 
 ### Fixed
 
-- `drvi.utils.port_to_scvi_tools` now guarantees an exact port: a `drvi-py` 0.2.0 - 0.2.8 model is ported when scvi-tools DRVI reproduces it exactly, and a `DRVIPortError` explains why otherwise. It newly supports models without latent splitting (`n_split_latent=1`), `nb_softmax` (`drvi-py <= 0.2.1`) and `split_map@N` models, and carries over the encoder dropout rate.
+- `drvi.utils.port_to_scvi_tools` now guarantees an exact port: a `drvi-py` 0.2.0 - 0.2.9 model is ported when scvi-tools DRVI reproduces it exactly, and a `DRVIPortError` explains why otherwise. It newly supports models without latent splitting (`n_split_latent=1`), `nb_softmax` (`drvi-py <= 0.2.1`) and `split_map@N` models, and carries over the encoder dropout rate.
 - In `drvi.internal.DRVI`, OOD interpretability scores no longer inflate the `add_to_counts` pseudo-count: it is now scaled to a typical cell.
 - In `drvi.internal.DRVI`, OOD interpretability scores are now correct for `split_aggregation="mean"`.
 
