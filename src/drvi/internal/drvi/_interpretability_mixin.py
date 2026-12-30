@@ -1,11 +1,10 @@
+# mypy: ignore-errors
 """Interpretability fixes for the internal DRVI. Developmental internal use only.
 
 Contains only the functions of ``scvi.external.drvi._interpretability_mixin`` (scvi-tools 1.5.3) that
 change, exactly as they are to be merged into scvi-tools.
 
-Once that is merged, remove ``GenerativeMixinPatch`` and this file, together with its ruff and mypy
-entries in ``pyproject.toml`` (``format.exclude``, the ``lint.per-file-ignores`` line and the mypy
-override).
+Once that is merged, remove ``GenerativeMixinPatch`` and this file.
 """
 
 from __future__ import annotations
@@ -17,15 +16,14 @@ import warnings
 from typing import TYPE_CHECKING
 
 import numpy as np
+import scvi
 import torch
 from scipy import sparse
-from torch.nn import functional as F
-
-import scvi
 from scvi import REGISTRY_KEYS
 from scvi.external.drvi._constants import DRVI_MODULE_KEYS
 from scvi.external.drvi._interpretability_mixin import _flatten_to_1d, _sparse_std
 from scvi.module._constants import MODULE_KEYS
+from torch.nn import functional as F
 
 from drvi.internal.drvi._constants import DRVI_EMBED_KEYS
 
@@ -39,6 +37,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+# fmt: off
 def get_decoder_log_total(unaggregated_params: Tensor, split_aggregation: str) -> Tensor:
     """Each cell's total decoder output before the softmax, in log space, ``(n_cells,)``.
 
