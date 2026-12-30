@@ -77,7 +77,7 @@ def test_arguments_ported(tmp_path, fixture, edits, ported):
     ("edits", "message"),
     [
         ({"version": "0.1.11"}, "only drvi-py >= 0.2.0"),
-        ({"version": "0.2.9"}, "newer than this porter knows"),
+        ({"version": "0.2.99"}, "newer than this porter knows"),
         ({"version": "not-a-version"}, "unrecognized drvi-py version"),
         ({"version": None}, "no drvi-py version is recorded"),
         # drvi-py <= 0.2.1 "pnb" (identity mean) and "nb" (exp mean) are not their 0.2.2 namesakes

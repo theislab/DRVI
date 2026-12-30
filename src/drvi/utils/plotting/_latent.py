@@ -17,6 +17,13 @@ if TYPE_CHECKING:
     from anndata import AnnData
 
 
+# How to get the `embed.var` columns that the latent plots need.
+_STATS_HINT = (
+    "Please run `model.set_latent_dimension_and_cell_stats(embed)` "
+    "(`model.set_latent_dimension_stats(embed)` with scvi-tools < 1.6)"
+)
+
+
 def _as_df(df: object) -> pd.DataFrame:
     """Narrow anndata's ``DataFrame | Dataset2D`` annotation to the `pandas.DataFrame` it is here.
 
@@ -302,13 +309,9 @@ def plot_latent_dims_in_umap(
     >>> plot_latent_dims_in_umap(embed, additional_columns=["cell_type", "batch"])
     """
     if order_col not in embed.var:
-        raise ValueError(
-            f'Column "{order_col}" not found in `embed.var`. Please run `set_latent_dimension_stats` to set order.'
-        )
+        raise ValueError(f'Column "{order_col}" not found in `embed.var`. {_STATS_HINT} to set order.')
     if remove_vanished and "vanished" not in embed.var:
-        raise ValueError(
-            'Column "vanished" not found in `embed.var`. Please run `set_latent_dimension_stats` to set vanished status.'
-        )
+        raise ValueError(f'Column "vanished" not found in `embed.var`. {_STATS_HINT} to set vanished status.')
 
     if max_cells_to_plot is not None and embed.n_obs > max_cells_to_plot:
         embed = sc.pp.subsample(embed, n_obs=max_cells_to_plot, copy=True)
@@ -473,14 +476,10 @@ def plot_latent_dims_in_heatmap(
     >>> plot_latent_dims_in_heatmap(embed, categorical_column="batch", figsize=(12, 8))
     """
     if order_col is not None and order_col not in embed.var:
-        raise ValueError(
-            f'Column "{order_col}" not found in `embed.var`. Please run `set_latent_dimension_stats` to set order.'
-        )
+        raise ValueError(f'Column "{order_col}" not found in `embed.var`. {_STATS_HINT} to set order.')
     if remove_vanished:
         if "vanished" not in embed.var:
-            raise ValueError(
-                'Column "vanished" not found in `embed.var`. Please run `set_latent_dimension_stats` to set vanished status.'
-            )
+            raise ValueError(f'Column "vanished" not found in `embed.var`. {_STATS_HINT} to set vanished status.')
         embed = embed[:, ~embed.var["vanished"]]
 
     if make_balanced:
