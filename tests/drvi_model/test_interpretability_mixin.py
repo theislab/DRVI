@@ -55,10 +55,11 @@ class TestInterpretabilityMixin:
                 adata.layers[l] = adata.layers[l].toarray()
         return adata
 
-    def _setup_and_train_model(self, adata, n_latent=8, max_epochs=2, **kwargs):
+    def _setup_and_train_model(self, adata, n_latent=8, max_epochs=2, continuous_covariate_keys=None, **kwargs):
         drvi.model.DRVI.setup_anndata(
             adata,
             categorical_covariate_keys=["batch"],
+            continuous_covariate_keys=continuous_covariate_keys,
             layer="counts",
             is_count_data=True,
         )
@@ -91,6 +92,12 @@ class TestInterpretabilityMixin:
         assert np.issubdtype(embed.var["reconstruction_effect"].dtype, np.floating)
         assert (embed.var["reconstruction_effect"] >= 0).all()
         assert np.isfinite(embed.obs["drvi_decoder_log_total"]).all()
+        expected_params = {"add_to_counts": 1.0, "compare_to": "zero", "vanished_threshold": 0.5}
+        assert embed.uns["drvi"]["latent_dimension_stats"] == expected_params
+        embed_removed = embed.copy()
+        model.set_latent_dimension_and_cell_stats(embed_removed, compare_to="removed")
+        assert embed_removed.uns["drvi"]["latent_dimension_stats"]["compare_to"] == "removed"
+        assert not np.allclose(embed_removed.var["reconstruction_effect"], embed.var["reconstruction_effect"])
 
     @pytest.fixture(scope="class")
     def trained_model_outputs_with_stats(self, trained_model_outputs):
@@ -114,14 +121,13 @@ class TestInterpretabilityMixin:
     def test_get_effect_of_splits_within_distribution_non_directional_weights(
         self, trained_model_outputs_with_stats, skip_threshold
     ):
-        """Non-directional weighted means use non-negative weights, so they stay within [0, max effect]."""
+        """Non-directional weighted means use non-negative weights, so they do not exceed the max effect."""
         adata, model, _embed = trained_model_outputs_with_stats
         result = model.get_effect_of_splits_within_distribution(
             adata=adata, directional=False, skip_threshold=skip_threshold
         )
         for key in ["linear_weighted_mean", "exp_weighted_mean"]:
-            assert (result[key] >= 0).all()
-            assert (result[key] <= result["max"] + 1e-5).all()
+            assert (result[key] <= np.maximum(result["max"], 0) + 1e-5).all()
 
         # the absolute latent value is the sum of the two directional weights
         directional = model.get_effect_of_splits_within_distribution(
@@ -132,6 +138,44 @@ class TestInterpretabilityMixin:
         sum_weights = sum_weights.sum(axis=1)[..., None]  # 2 x n_latent x 1
         expected = (directional * np.maximum(sum_weights, 1.0)).sum(axis=0) / np.maximum(sum_weights.sum(axis=0), 1.0)
         np.testing.assert_allclose(result["linear_weighted_mean"], expected, rtol=1e-4, atol=1e-6)
+
+    @pytest.mark.parametrize("cont_keys", [None, ["age"]])
+    def test_effect_of_splits_within_distribution_sum_aggregation(self, cont_keys):
+        """With sum (average) aggregation the IND effects add up to the change of the log mean from z = 0."""
+        adata = self._make_test_adata()
+        adata.obs["age"] = np.random.normal(size=adata.n_obs)
+        model = self._setup_and_train_model(
+            adata, max_epochs=1, split_aggregation="sum", continuous_covariate_keys=cont_keys
+        )
+        cont_values = adata.obs[cont_keys].to_numpy(dtype=np.float32) if cont_keys else None
+        effects, effects_removed = (
+            np.concatenate(
+                [
+                    effect.cpu().numpy()
+                    for effect, _ in model.iterate_on_effect_of_splits_within_distribution(
+                        adata=adata, compare_to=compare_to
+                    )
+                ]
+            )
+            for compare_to in ("zero", "removed")
+        )
+        latent = model.get_latent_representation(adata)
+        log_mean, log_mean_null = (
+            model.decode_latent_samples(
+                z, cat_values=adata.obs["batch"].to_numpy()[:, None], cont_values=cont_values, map_cat_values=True
+            )
+            for z in (latent, np.zeros_like(latent))
+        )
+        # the decoder normalizes each cell, so the effects match up to a constant per cell
+        for actual, expected in ((effects, log_mean - log_mean_null), (effects_removed, log_mean)):
+            actual = actual.sum(axis=(1, 2))
+            np.testing.assert_allclose(
+                actual - actual.mean(axis=1, keepdims=True), expected - expected.mean(axis=1, keepdims=True), atol=1e-4
+            )
+        assert (effects < 0).any()
+        embed = ad.AnnData(latent)
+        model.set_latent_dimension_and_cell_stats(embed)
+        np.testing.assert_allclose(embed.var["reconstruction_effect"], np.abs(effects).sum(axis=(0, 1, 3)), rtol=1e-3)
 
     def test_get_effect_of_splits_out_of_distribution(self, trained_model_outputs_with_stats):
         adata, model, embed = trained_model_outputs_with_stats
@@ -176,6 +220,14 @@ class TestInterpretabilityMixin:
         assert out is None
         assert "OOD_combined_positive" in embed_copy.varm
         assert "OOD_combined_negative" in embed_copy.varm
+        model.calculate_interpretability_scores(embed_copy, methods="IND")
+        params = embed_copy.uns["drvi"]["interpretability_scores"]
+        assert params.keys() == set(embed_copy.varm.keys())
+        assert params["OOD_combined_positive"] == {"add_to_counts": 100.0, "n_steps": 20, "n_samples": 100}
+        assert params["IND_max_positive"] == {"add_to_counts": 10.0, "compare_to": "zero", "skip_threshold": 1.0}
+        model.calculate_interpretability_scores(embed_copy, methods="ALL", add_to_counts=5.0, compare_to="removed")
+        assert params["OOD_combined_positive"]["add_to_counts"] == 5.0
+        assert params["IND_max_positive"] == {"add_to_counts": 5.0, "compare_to": "removed", "skip_threshold": 1.0}
 
     def test_calculate_interpretability_scores_return(self, trained_model_outputs_with_stats):
         adata, model, embed = trained_model_outputs_with_stats
@@ -184,6 +236,10 @@ class TestInterpretabilityMixin:
         assert "IND_max" in result
         assert result["IND_max"].shape[0] == embed.n_vars
         assert result["IND_max"].shape[1] == adata.n_vars
+        result = model.calculate_interpretability_scores(embed, methods=["OOD_combined"], inplace=False)
+        assert set(result) == {"OOD_combined_positive", "OOD_combined_negative"}
+        with pytest.raises(TypeError, match="add_to_count"):  # Misspelling of "add_to_counts"
+            model.calculate_interpretability_scores(embed, add_to_count=10.0)
 
     def test_get_interpretability_scores(self, trained_model_outputs_with_stats):
         adata, model, embed = trained_model_outputs_with_stats
@@ -208,18 +264,18 @@ class TestInterpretabilityMixin:
         adata, model, embed = trained_model_outputs_with_stats
         embed_copy = embed.copy()
         model.calculate_interpretability_scores(embed_copy, methods="OOD", inplace=True)
-        fig = model.plot_interpretability_scores(embed_copy, adata, show=False, score_threshold=-1.0)
+        # vanished dimensions are kept, as the random model may have only vanished ones
+        kwargs = {"show": False, "score_threshold": -1.0, "hide_vanished": False}
+        fig = model.plot_interpretability_scores(embed_copy, adata, **kwargs)
         assert fig is not None
         plt.close(fig)
 
         dim_subset = ["DR 1+", "DR 1-", "DR 2+", "DR 2-"]
-        fig_subset = model.plot_interpretability_scores(
-            embed_copy, adata, show=False, score_threshold=-1.0, dim_subset=dim_subset
-        )
+        fig_subset = model.plot_interpretability_scores(embed_copy, adata, dim_subset=dim_subset, **kwargs)
         assert fig_subset is not None
         plt.close(fig_subset)
 
         model.calculate_interpretability_scores(embed_copy, methods="OOD", inplace=True, directional=False)
-        fig = model.plot_interpretability_scores(embed_copy, adata, show=False, score_threshold=-1.0, directional=False)
+        fig = model.plot_interpretability_scores(embed_copy, adata, directional=False, **kwargs)
         assert fig is not None
         plt.close(fig)

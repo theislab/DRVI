@@ -8,10 +8,16 @@ and this project adheres to [Semantic Versioning][].
 [keep a changelog]: https://keepachangelog.com/en/1.0.0/
 [semantic versioning]: https://semver.org/spec/v2.0.0.html
 
-## [0.2.9] - 2026-12-22
+## [0.2.9] - 2026-12-30
 
 ### Added
 - `model.set_latent_dimension_and_cell_stats` sets the latent dimension stats in `embed.var` and a per-cell decoder total in `embed.obs["drvi_decoder_log_total"]`.
+- `embed.uns` now logs the interpretability parameters.
+
+### Changed
+- `model.iterate_on_ae_output` now also yields the input tensors: `(tensors, inference_outputs, generative_outputs, losses)`.
+- Interpretability scores and latent dimension stats now accept `compare_to`, and some defaults are updated.
+- IND interpretability scores and `reconstruction_effect` are now compared to `z = 0`, which can change some `DR` titles.
 
 ### Deprecated
 - `model.set_latent_dimension_stats`; use `model.set_latent_dimension_and_cell_stats` instead.
