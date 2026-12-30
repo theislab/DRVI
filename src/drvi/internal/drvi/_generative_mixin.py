@@ -16,6 +16,64 @@ if TYPE_CHECKING:
     from torch import Tensor
 
 
+# fmt: off
+class GenerativeMixinPatch:
+    """Temporary: changed methods of the scvi-tools ``GenerativeMixin``.
+
+    To be removed with ``InterpretabilityMixinPatch``, once the fixes are released in scvi-tools.
+    """
+
+    # provided by the scvi-tools model class this mixin is combined with
+    module: Any
+    _validate_anndata: Any
+    _make_data_loader: Any
+
+    @torch.inference_mode()
+    def iterate_on_ae_output(
+        self,
+        adata: AnnData | None = None,
+        dataloader: Iterator[dict[str, Tensor | None]] | None = None,
+        indices: Sequence[int] | None = None,
+        batch_size: int | None = None,
+        deterministic: bool = False,
+    ):
+        """Yield ``(tensors, inference_outputs, generative_outputs)`` per minibatch.
+
+        Runs the full autoencoder (encoder + decoder) over ``adata`` (or a custom ``dataloader``,
+        e.g. from an out-of-core datamodule) via ``module.forward(compute_loss=False)`` (no loss
+        computed). With ``deterministic=True`` the bottleneck uses the posterior mean.
+        """
+        _validate_adata_dataloader_input(self, adata, dataloader)
+        if dataloader is None:
+            adata = self._validate_anndata(adata)
+            dataloader = self._make_data_loader(
+                adata=adata, indices=indices, batch_size=batch_size
+            )
+
+        prev_inspect_mode = self.module.inspect_mode
+        prev_fully_deterministic = self.module.fully_deterministic
+        self.module.inspect_mode = True
+        try:
+            if deterministic:
+                self.module.fully_deterministic = True
+            for tensors in tqdm(dataloader, mininterval=5.0):
+                yield tensors, *self.module.forward(tensors=tensors, compute_loss=False)
+        finally:
+            self.module.fully_deterministic = prev_fully_deterministic
+            self.module.inspect_mode = prev_inspect_mode
+
+    @torch.inference_mode()
+    def iterate_on_decoded_latent_samples(self, *args: Any, **kwargs: Any):
+        """Yield decoder outputs for latent samples, with ``lib`` as size factor if the model uses one."""
+        prev_use_size_factor_key = self.module.use_size_factor_key
+        self.module.use_size_factor_key = False
+        try:
+            yield from super().iterate_on_decoded_latent_samples(*args, **kwargs)  # type: ignore[misc]
+        finally:
+            self.module.use_size_factor_key = prev_use_size_factor_key
+# fmt: on
+
+
 class SparseLatentMixin:
     """Sparse latent-representation accessors for the DRVI-family models.
 

@@ -1,10 +1,11 @@
-"""Interpretability mixin for the internal DRVI. Developmental internal use only.
+"""Interpretability fixes for the internal DRVI. Developmental internal use only.
 
-A copy of ``scvi.external.drvi._interpretability_mixin`` (scvi-tools 1.5.2), kept in its
-formatting, with interpretability fixes that are to be merged into scvi-tools.
+Contains only the functions of ``scvi.external.drvi._interpretability_mixin`` (scvi-tools 1.5.3) that
+change, exactly as they are to be merged into scvi-tools.
 
-Once that is merged, remove this file together with its ruff and mypy entries in
-``pyproject.toml`` (``format.exclude``, the ``lint.per-file-ignores`` line and the mypy override).
+Once that is merged, remove ``GenerativeMixinPatch`` and this file, together with its ruff and mypy
+entries in ``pyproject.toml`` (``format.exclude``, the ``lint.per-file-ignores`` line and the mypy
+override).
 """
 
 from __future__ import annotations
@@ -16,7 +17,6 @@ import warnings
 from typing import TYPE_CHECKING
 
 import numpy as np
-import pandas as pd
 import torch
 from scipy import sparse
 from torch.nn import functional as F
@@ -24,6 +24,7 @@ from torch.nn import functional as F
 import scvi
 from scvi import REGISTRY_KEYS
 from scvi.external.drvi._constants import DRVI_MODULE_KEYS
+from scvi.external.drvi._interpretability_mixin import _flatten_to_1d, _sparse_std
 from scvi.module._constants import MODULE_KEYS
 
 from drvi.internal.drvi._constants import DRVI_EMBED_KEYS
@@ -36,23 +37,6 @@ if TYPE_CHECKING:
     from torch import Tensor
 
 logger = logging.getLogger(__name__)
-
-
-def _flatten_to_1d(arr: np.ndarray | sparse.csr_matrix) -> np.ndarray:
-    """Flatten a dense or sparse array to a 1D dense array."""
-    dense = arr.todense() if sparse.issparse(arr) else arr
-    return np.asarray(dense).flatten()
-
-
-def _sparse_std(x: sparse.csr_matrix, axis: int = 0, ddof: int = 0) -> np.ndarray:
-    """Standard deviation of a sparse matrix without densifying."""
-    mean_sq = np.asarray(x.power(2).mean(axis=axis)).squeeze(axis=axis)
-    sq_mean = np.asarray(np.power(x.mean(axis=axis), 2)).squeeze(axis=axis)
-    var = mean_sq - sq_mean
-    if ddof > 0:
-        n = x.shape[axis]
-        var = var * (n / (n - ddof))
-    return np.sqrt(np.maximum(var, 0))
 
 
 def get_decoder_log_total(unaggregated_params: Tensor, split_aggregation: str) -> Tensor:
@@ -79,7 +63,9 @@ def get_decoder_log_total(unaggregated_params: Tensor, split_aggregation: str) -
 def get_direct_effect_of_latent_splits(
     unaggregated_params: Tensor,
     split_aggregation: str,
-    add_to_counts: float,
+    log_add_to_counts: Tensor,
+    null_params: Tensor,
+    compare_to: Literal["zero", "removed"],
 ) -> Tensor:
     """Per-split, per-gene effect ``(n_cells, n_splits, n_genes)`` from a decoder's split params.
 
@@ -90,14 +76,19 @@ def get_direct_effect_of_latent_splits(
         :class:`~scvi.external.drvi.DecoderDRVI` in ``inspect_mode``.
     split_aggregation
         How the decoder aggregates the splits: ``"logsumexp"`` or ``"mean"``.
-    add_to_counts
-        Pseudo-count added before taking the effect ratio (``"logsumexp"`` only).
+    log_add_to_counts
+        Each cell's pseudo-count in the log space of the decoder parameters, shape ``(n_cells,)``
+        (``"logsumexp"`` only).
+    null_params
+        ``unaggregated_params`` at ``z = 0``.
+    compare_to
+        Reference for the effect of a split: ``"zero"`` (the split at ``z = 0``) or ``"removed"``
+        (the split is left out).
     """
+    if compare_to not in ("zero", "removed"):
+        raise ValueError(f"`compare_to` must be 'zero' or 'removed', got {compare_to!r}.")
     if split_aggregation == "logsumexp":
-        # softmax(x) == softmax(x + c); the library / -log(K) constants cancel, but the
-        # add_to_counts offset depends on the total decoder effect (a 1e6-count cell).
-        decoder_log_total = get_decoder_log_total(unaggregated_params, split_aggregation)
-        log_add_to_counts = decoder_log_total + np.log(add_to_counts / 1e6)
+        # softmax(x) == softmax(x + c): the library / -log(K) constants cancel.
         log_mean_params = torch.cat(
             [
                 unaggregated_params,
@@ -105,9 +96,15 @@ def get_direct_effect_of_latent_splits(
             ],
             dim=-2,
         )  # n_samples x (n_splits + 1) x n_genes
-        return -torch.log(1 - F.softmax(log_mean_params, dim=-2)[:, :-1, :])
+        remaining_share = 1 - F.softmax(log_mean_params, dim=-2)[:, :-1, :]
+        if compare_to == "zero":
+            remaining_share += torch.exp(
+                null_params - torch.logsumexp(log_mean_params, dim=-2, keepdim=True)
+            )
+        return -torch.log(remaining_share)
     elif split_aggregation == "mean":
-        return torch.abs(unaggregated_params)
+        effect = unaggregated_params - null_params if compare_to == "zero" else unaggregated_params
+        return effect / unaggregated_params.shape[-2]
     else:
         raise NotImplementedError(
             "Only 'logsumexp' and 'mean' aggregations are supported for interpretability."
@@ -115,56 +112,105 @@ def get_direct_effect_of_latent_splits(
 
 
 class InterpretabilityMixinPatch:
-    """Interpretability analyses for DRVI's latent factors (splits).
-
-    Temporary: a patched copy of scvi-tools' ``InterpretabilityMixin``, to be removed once the
-    fixes are released in scvi-tools.
-
-    Quantifies how much each latent split contributes to the
-    reconstructed expression, both in-distribution (over the data) and out-of-distribution (by
-    traversing each latent dimension), and outputs the per-gene scores for downstream use.
-    Relies on the additive split decoder exposing per-split parameters in ``inspect_mode`` (see
-    :class:`~scvi.external.drvi.DecoderDRVI`) and on the :class:`GenerativeMixin` iterators.
-    """
+    """Temporary: changed methods of the scvi-tools ``InterpretabilityMixin``."""
 
     def _get_n_cats_per_cov(self) -> list[int]:
         """Number of categories for each categorical covariate (empty if none registered)."""
-        if REGISTRY_KEYS.CAT_COVS_KEY in self.adata_manager.data_registry:
-            state = self.adata_manager.get_state_registry(REGISTRY_KEYS.CAT_COVS_KEY)
-            return list(state.n_cats_per_key)
-        return []
+        state = self.get_state_registry(REGISTRY_KEYS.CAT_COVS_KEY)
+        return list(state.get("n_cats_per_key", []))
 
-    def _get_norm_of_splits(self, latent: Tensor) -> Tensor:
-        """Reduce latent ``(..., n_latent)`` to L2 norms ``(..., n_split)``."""
-        n_split = self.module.n_split_latent
-        n_latent = latent.shape[-1]
-        return latent.reshape(*latent.shape[:-1], n_split, n_latent // n_split).norm(dim=-1)
+    def _get_decoder_log_total(self, unaggregated_params: Tensor) -> Tensor:
+        """Each cell's total decoder output before the softmax, in log space, ``(n_cells,)``."""
+        return get_decoder_log_total(unaggregated_params, self.module.split_aggregation)
+
+    @torch.inference_mode()
+    def _get_null_params_cache(self) -> Tensor | None:
+        """Cache of the decoder parameters at ``z = 0``.
+
+        Shape ``(n_batch, *n_cats_per_cov, n_splits, n_genes)``, or ``None`` if the model has
+        continuous covariates. Use :meth:`_get_cell_null_params` to get the values of cells.
+        """
+        if self.summary_stats.get("n_extra_continuous_covs", 0) > 0:
+            return None
+        n_cat_total = [self.summary_stats.n_batch, *self._get_n_cats_per_cov()]
+        all_cat_combinations = np.asarray(
+            list(itertools.product(*[range(n) for n in n_cat_total]))
+        )
+        null_params = torch.cat(
+            [
+                gen_output[DRVI_MODULE_KEYS.PX_UNAGGREGATED_PARAMS_KEY]
+                for gen_output in self.iterate_on_decoded_latent_samples(
+                    z=np.zeros((len(all_cat_combinations), self.module.n_latent)),
+                    batch_values=all_cat_combinations[:, 0],
+                    cat_values=all_cat_combinations[:, 1:] if len(n_cat_total) > 1 else None,
+                )
+            ]
+        )
+        return null_params.reshape(*n_cat_total, *null_params.shape[1:])
+
+    def _get_cell_null_params(self, tensors: dict, cached_null_params: Tensor | None) -> Tensor:
+        """Decoder parameters at ``z = 0`` with each cell's covariates.
+
+        Shape ``(n_cells, n_splits, n_genes)``.
+        """
+        if self.summary_stats.get("n_extra_continuous_covs", 0) > 0:
+            n_cells = tensors[REGISTRY_KEYS.BATCH_KEY].shape[0]
+            generative_input = self.module._get_generative_input(
+                tensors=tensors,
+                inference_outputs={
+                    MODULE_KEYS.Z_KEY: torch.zeros(n_cells, self.module.n_latent),
+                    MODULE_KEYS.LIBRARY_KEY: torch.zeros(n_cells, 1),
+                },
+            )
+            generative_outputs = self.module.generative(**generative_input)
+            return generative_outputs[DRVI_MODULE_KEYS.PX_UNAGGREGATED_PARAMS_KEY]
+        cat_covs = [tensors[REGISTRY_KEYS.BATCH_KEY]]
+        if tensors.get(REGISTRY_KEYS.CAT_COVS_KEY) is not None:
+            cat_covs.append(tensors[REGISTRY_KEYS.CAT_COVS_KEY])
+        return cached_null_params[torch.cat(cat_covs, dim=1).long().unbind(dim=1)]
 
     def _get_direct_effect_of_latent_splits(
-        self, generative_outputs: dict, add_to_counts: float
+        self,
+        unaggregated_params: Tensor,
+        log_add_to_counts: Tensor,
+        cell_null_params: Tensor,
+        compare_to: Literal["zero", "removed"],
     ) -> Tensor:
         """Per-split, per-gene effect ``(n_cells, n_splits, n_genes)`` from the decoder params."""
         return get_direct_effect_of_latent_splits(
-            generative_outputs[DRVI_MODULE_KEYS.PX_UNAGGREGATED_PARAMS_KEY],
+            unaggregated_params,
             self.module.split_aggregation,
-            add_to_counts,
+            log_add_to_counts,
+            cell_null_params,
+            compare_to,
         )
 
-    def _get_decoder_log_total(self, generative_outputs: dict) -> Tensor:
-        """Each cell's total decoder output before the softmax, in log space, ``(n_cells,)``."""
-        return get_decoder_log_total(
-            generative_outputs[DRVI_MODULE_KEYS.PX_UNAGGREGATED_PARAMS_KEY],
-            self.module.split_aggregation,
-        )
+    @torch.inference_mode()
+    def _iterate_on_direct_effect_of_latent_splits(
+        self, add_to_counts: float, compare_to: Literal["zero", "removed"], **kwargs: Any
+    ):
+        """Yield ``(inference_outputs, decoder_log_total, effect_tensor)`` per minibatch."""
+        cached_null_params = self._get_null_params_cache()
+        for tensors, inference_outputs, generative_outputs in self.iterate_on_ae_output(**kwargs):
+            unaggregated_params = generative_outputs[DRVI_MODULE_KEYS.PX_UNAGGREGATED_PARAMS_KEY]
+            cell_null_params = self._get_cell_null_params(tensors, cached_null_params)
+            decoder_log_total = self._get_decoder_log_total(unaggregated_params)
+            # add_to_counts is added to each gene of a cell with 1e6 total counts
+            log_add_to_counts = decoder_log_total + np.log(add_to_counts / 1e6)
+            effect_tensor = self._get_direct_effect_of_latent_splits(
+                unaggregated_params, log_add_to_counts, cell_null_params, compare_to
+            )
+            yield inference_outputs, decoder_log_total, effect_tensor
 
     @torch.inference_mode()
     def iterate_on_effect_of_splits_within_distribution(
         self,
         adata: AnnData | None = None,
         dataloader: Iterator[dict[str, Tensor | None]] | None = None,
-        add_to_counts: float = 1.0,
+        add_to_counts: float = 10.0,
         deterministic: bool = True,
         directional: bool = True,
+        compare_to: Literal["zero", "removed"] = "zero",
         **kwargs: Any,
     ):
         """Yield ``(effect_tensor, latent)`` per minibatch: each split's effect on every gene.
@@ -188,6 +234,9 @@ class InterpretabilityMixinPatch:
         directional
             If ``True`` (default), split each effect into the factor's positive and negative
             directions. Requires ``n_split_latent == n_latent``.
+        compare_to
+            Reference for the effect of a split: ``"zero"`` (default, the split at ``z = 0``) or
+            ``"removed"`` (the split is left out).
         kwargs
             Forwarded to :meth:`iterate_on_ae_output` (e.g. ``indices``, ``batch_size``).
 
@@ -204,17 +253,21 @@ class InterpretabilityMixinPatch:
                 "Directional in-distribution interpretability requires one split per latent."
             )
 
-        for inference_outputs, generative_outputs in self.iterate_on_ae_output(
+        # effect_tensor: n_cells x n_splits x n_genes
+        for (
+            inference_outputs,
+            _decoder_log_total,
+            effect_tensor,
+        ) in self._iterate_on_direct_effect_of_latent_splits(
             adata=adata,
             dataloader=dataloader,
+            add_to_counts=add_to_counts,
             deterministic=deterministic,
+            compare_to=compare_to,
             **kwargs,
         ):
             # posterior mean, n_cells x n_latent
             latent = inference_outputs[MODULE_KEYS.QZ_KEY].loc
-            effect_tensor = self._get_direct_effect_of_latent_splits(
-                generative_outputs, add_to_counts
-            )
 
             if directional:
                 pos_mask = (latent > 0).float().unsqueeze(-1)
@@ -233,6 +286,7 @@ class InterpretabilityMixinPatch:
         adata: AnnData | None = None,
         dataloader: Iterator[dict[str, Tensor | None]] | None = None,
         vanished_threshold: float = 0.5,
+        compare_to: Literal["zero", "removed"] = "zero",
     ) -> None:
         """Annotate ``embed`` with latent dimension stats (``var``) and cell stats (``obs``).
 
@@ -256,6 +310,9 @@ class InterpretabilityMixinPatch:
         vanished_threshold
             A dimension (or direction) is flagged as "vanished" (inactive) when its maximum
             absolute latent value stays below this threshold.
+        compare_to
+            Reference for the effect of a factor: ``"zero"`` (default, the factor at ``z = 0``) or
+            ``"removed"`` (the factor is left out).
 
         Notes
         -----
@@ -263,25 +320,28 @@ class InterpretabilityMixinPatch:
         ``max``, ``std``, ``std_abs``, ``title`` and ``vanished`` (+ per-direction vanished flags)
         to ``embed.var``, and ``drvi_decoder_log_total`` (each cell's total decoder output before
         the softmax, in log space) to ``embed.obs``.
+        The parameters are stored in ``embed.uns["drvi"]["latent_dimension_stats"]``.
         """
         n_latent = self.module.n_latent
         n_split = self.module.n_split_latent
         if "original_dim_id" not in embed.var:
             embed.var["original_dim_id"] = np.arange(embed.var.shape[0])
 
+        effect_params = {"add_to_counts": 1.0, "compare_to": compare_to}
         recon_per_split = 0.0
-        decoder_log_total = []
-        for _inference_outputs, generative_outputs in self.iterate_on_ae_output(
-            adata=adata, dataloader=dataloader, deterministic=True
+        decoder_log_totals = []
+        # effect_tensor: n_cells x n_splits x n_genes
+        for (
+            _inference_outputs,
+            decoder_log_total,
+            effect_tensor,
+        ) in self._iterate_on_direct_effect_of_latent_splits(
+            adata=adata, dataloader=dataloader, deterministic=True, **effect_params
         ):
-            # n_cells x n_splits x n_genes
-            effect_tensor = self._get_direct_effect_of_latent_splits(
-                generative_outputs, add_to_counts=1.0
-            )
-            recon_per_split = recon_per_split + effect_tensor.sum(dim=-1).sum(dim=0).cpu()
-            decoder_log_total.append(self._get_decoder_log_total(generative_outputs).cpu())
+            recon_per_split = recon_per_split + effect_tensor.abs_().sum(dim=-1).sum(dim=0).cpu()
+            decoder_log_totals.append(decoder_log_total.cpu())
 
-        embed.obs[DRVI_EMBED_KEYS.DECODER_LOG_TOTAL_KEY] = torch.cat(decoder_log_total).numpy(
+        embed.obs[DRVI_EMBED_KEYS.DECODER_LOG_TOTAL_KEY] = torch.cat(decoder_log_totals).numpy(
             force=True
         )
 
@@ -309,6 +369,10 @@ class InterpretabilityMixinPatch:
         embed.var["vanished"] = embed.var["max_value"] < vanished_threshold
         embed.var["vanished_positive_direction"] = embed.var["max"] < vanished_threshold
         embed.var["vanished_negative_direction"] = embed.var["min"] > -vanished_threshold
+        embed.uns.setdefault(DRVI_EMBED_KEYS.UNS_KEY, {})[DRVI_EMBED_KEYS.STATS_PARAMS_KEY] = {
+            **effect_params,
+            "vanished_threshold": vanished_threshold,
+        }
 
     def set_latent_dimension_stats(
         self,
@@ -319,7 +383,8 @@ class InterpretabilityMixinPatch:
     ) -> None:
         """Annotate ``embed.var`` with per-dimension reconstruction effect, ordering and stats.
 
-        Deprecated: use :meth:`set_latent_dimension_and_cell_stats` instead.
+        .. deprecated:: 1.6.0
+            Use :meth:`set_latent_dimension_and_cell_stats` instead.
 
         Delegates to :meth:`set_latent_dimension_and_cell_stats`, which computes the latent
         dimension statistics (``embed.var``) together with the per-cell statistics (``embed.obs``)
@@ -340,9 +405,10 @@ class InterpretabilityMixinPatch:
         self,
         adata: AnnData | None = None,
         dataloader: Iterator[dict[str, Tensor | None]] | None = None,
-        add_to_counts: float = 1.0,
+        add_to_counts: float = 10.0,
         deterministic: bool = True,
         directional: bool = True,
+        compare_to: Literal["zero", "removed"] = "zero",
         aggregations: Sequence[Literal["max", "linear_weighted_mean", "exp_weighted_mean"]]
         | str = "ALL",
         skip_threshold: float = 1.0,
@@ -367,6 +433,9 @@ class InterpretabilityMixinPatch:
         directional
             If ``True`` (default), score the factor's positive and negative directions separately.
             Requires ``n_split_latent == n_latent``.
+        compare_to
+            Reference for the effect of a split: ``"zero"`` (default, the split at ``z = 0``) or
+            ``"removed"`` (the split is left out).
         aggregations
             Which cell-aggregation(s) to compute: ``"max"`` (peak effect across cells),
             ``"linear_weighted_mean"`` and ``"exp_weighted_mean"`` (activation-weighted means), or
@@ -395,6 +464,7 @@ class InterpretabilityMixinPatch:
                 add_to_counts=add_to_counts,
                 deterministic=deterministic,
                 directional=directional,
+                compare_to=compare_to,
                 **kwargs,
             )
         ):
@@ -459,7 +529,7 @@ class InterpretabilityMixinPatch:
         embed: AnnData,
         n_steps: int = 20,
         n_samples: int = 100,
-        add_to_counts: float = 1.0,
+        add_to_counts: float = 100.0,
         directional: bool = True,
         batch_size: int = scvi.settings.batch_size,
         seed: int | None = None,
@@ -618,7 +688,7 @@ class InterpretabilityMixinPatch:
         embed: AnnData,
         methods: Sequence[str] | str = "OOD",
         directional: bool = True,
-        add_to_counts: float = 1.0,
+        add_to_counts: float | None = None,
         inplace: bool = True,
         **kwargs: Any,
     ) -> dict[str, np.ndarray] | None:
@@ -638,21 +708,25 @@ class InterpretabilityMixinPatch:
             Which analyses to run: ``"IND"`` (in-distribution, over the data via
             :meth:`get_effect_of_splits_within_distribution`), ``"OOD"`` (default; out-of-
             distribution latent traversal via :meth:`get_effect_of_splits_out_of_distribution`), or
-            ``"ALL"`` for both. A sequence of these is also accepted.
+            ``"ALL"`` for both. A sequence of these or of specific scores (e.g. ``"OOD_combined"``)
+            is also accepted.
         directional
             If ``True`` (default), each factor's positive and negative directions are scored
             separately and the resulting keys gain a ``_positive`` / ``_negative`` suffix. Requires
             ``n_split_latent == n_latent``.
         add_to_counts
-            Pseudo-count forwarded to the underlying effect computations (see those methods).
+            Pseudo-count forwarded to the underlying effect computations (see those methods). If
+            ``None`` (default), 10 is used for IND and 100 for OOD.
         inplace
-            If ``True`` (default), store each score matrix in ``embed.varm`` and return ``None``;
-            otherwise return them as a dict and leave ``embed`` untouched.
+            If ``True`` (default), store each score matrix in ``embed.varm`` and the parameters
+            used for it in ``embed.uns["drvi"]["interpretability_scores"][key]``, and return
+            ``None``; otherwise return the scores as a dict and leave ``embed`` untouched.
         kwargs
             Extra keyword arguments forwarded to the underlying method(s), each filtered to the
-            arguments that method actually accepts. Useful ones include ``adata`` / ``dataloader``,
-            ``deterministic`` and ``skip_threshold`` (IND), and ``n_steps``, ``n_samples``,
-            ``seed`` and ``batch_size`` (OOD).
+            arguments that method actually accepts. An argument that none of them accepts raises a
+            ``TypeError``. Useful ones include ``adata`` / ``dataloader``,
+            ``deterministic``, ``compare_to`` and ``skip_threshold`` (IND), and ``n_steps``,
+            ``n_samples``, ``seed`` and ``batch_size`` (OOD).
 
         Returns
         -------
@@ -666,6 +740,14 @@ class InterpretabilityMixinPatch:
         ``max_possible`` and ``combined`` for OOD (e.g. ``"OOD_combined_positive"``). These are the
         keys :meth:`get_interpretability_scores` reads back (default ``"OOD_combined"``).
         """
+        ind_params = inspect.signature(self.get_effect_of_splits_within_distribution).parameters
+        ood_params = inspect.signature(self.get_effect_of_splits_out_of_distribution).parameters
+        unknown_kwargs = kwargs.keys() - ind_params.keys() - ood_params.keys()
+        if unknown_kwargs:
+            raise TypeError(f"Unexpected keyword arguments: {sorted(unknown_kwargs)}.")
+        if add_to_counts is not None:
+            kwargs["add_to_counts"] = add_to_counts
+
         if methods == "ALL":
             methods = ["IND", "OOD"]
         elif isinstance(methods, str):
@@ -673,29 +755,36 @@ class InterpretabilityMixinPatch:
         calculate_ind = any(m.startswith("IND") for m in methods)
         calculate_ood = any(m.startswith("OOD") for m in methods)
 
-        all_results = {}
+        all_results, used_params = {}, {}
         if calculate_ind:
-            sig = inspect.signature(self.get_effect_of_splits_within_distribution)
-            valid_kwargs = {k: v for k, v in kwargs.items() if k in sig.parameters}
+            valid_kwargs = {k: v for k, v in kwargs.items() if k in ind_params}
             result_dict = self.get_effect_of_splits_within_distribution(
-                directional=directional,
-                add_to_counts=add_to_counts,
-                aggregations="ALL",
-                **valid_kwargs,
+                directional=directional, aggregations="ALL", **valid_kwargs
             )
+            used_params["IND"] = {
+                k: kwargs.get(k, ind_params[k].default)
+                for k in ("add_to_counts", "compare_to", "skip_threshold")
+            }
             for key, value in result_dict.items():
+                if f"IND_{key}" not in methods and "IND" not in methods:
+                    continue
                 if directional:
                     all_results[f"IND_{key}_positive"] = value[0]
                     all_results[f"IND_{key}_negative"] = value[1]
                 else:
                     all_results[f"IND_{key}"] = value
         if calculate_ood:
-            sig = inspect.signature(self.get_effect_of_splits_out_of_distribution)
-            valid_kwargs = {k: v for k, v in kwargs.items() if k in sig.parameters}
+            valid_kwargs = {k: v for k, v in kwargs.items() if k in ood_params}
             result_dict = self.get_effect_of_splits_out_of_distribution(
-                embed=embed, directional=directional, add_to_counts=add_to_counts, **valid_kwargs
+                embed=embed, directional=directional, **valid_kwargs
             )
+            used_params["OOD"] = {
+                k: kwargs.get(k, ood_params[k].default)
+                for k in ("add_to_counts", "n_steps", "n_samples")
+            }
             for key, value in result_dict.items():
+                if f"OOD_{key}" not in methods and "OOD" not in methods:
+                    continue
                 if directional:
                     all_results[f"OOD_{key}_positive"] = value[0]
                     all_results[f"OOD_{key}_negative"] = value[1]
@@ -707,79 +796,9 @@ class InterpretabilityMixinPatch:
                 if key in embed.varm:
                     logger.warning("Key %s already exists in embed.varm, overwriting.", key)
                 embed.varm[key] = value
+                method = key.split("_")[0]  # IND or OOD
+                embed.uns.setdefault(DRVI_EMBED_KEYS.UNS_KEY, {}).setdefault(
+                    DRVI_EMBED_KEYS.SCORE_PARAMS_KEY, {}
+                )[key] = {**used_params[method]}
             return None
         return all_results
-
-    def get_interpretability_scores(
-        self,
-        embed: AnnData,
-        adata: AnnData,
-        key: str = "OOD_combined",
-        directional: bool = True,
-        gene_symbols: str | None = None,
-        order_col: str = "order",
-        title_col: str = "title",
-        hide_vanished: bool = True,
-    ) -> pd.DataFrame:
-        """Return interpretability scores as a genes (rows) × dimensions (cols) DataFrame.
-
-        Reads scores stored in ``embed.varm`` by :meth:`calculate_interpretability_scores` and the
-        per-dimension annotations from :meth:`set_latent_dimension_and_cell_stats`, returning a
-        tidy, ordered and labeled table for inspection.
-
-        Parameters
-        ----------
-        embed
-            AnnData of the latent space with scores in ``varm`` and the
-            :meth:`set_latent_dimension_and_cell_stats` annotations in ``var``.
-        adata
-            Data AnnData, used to take the gene names for the DataFrame columns.
-        key
-            ``varm`` score key to read (default ``"OOD_combined"``). With ``directional``, the
-            ``_positive`` / ``_negative`` suffixes are appended automatically.
-        directional
-            If ``True`` (default), include both the positive and negative direction of each factor
-            as separate columns (titles suffixed with ``+`` / ``-``).
-        gene_symbols
-            ``adata.var`` column to use for gene names; defaults to ``adata.var_names``.
-        order_col
-            ``embed.var`` column used to order the dimension columns (default ``"order"``).
-        title_col
-            ``embed.var`` column used to label the dimension columns (default ``"title"``).
-        hide_vanished
-            If ``True`` (default), drop factors (or directions) flagged as vanished by
-            :meth:`set_latent_dimension_and_cell_stats`.
-
-        Returns
-        -------
-        A :class:`~pandas.DataFrame` of genes (rows) × dimensions (columns).
-        """
-        if directional:
-            effect_data = np.concatenate(
-                [embed.varm[key + "_positive"], embed.varm[key + "_negative"]]
-            )
-            var_info = (
-                pd.concat([embed.var.assign(direction="+"), embed.var.assign(direction="-")])
-                .assign(title=lambda df: df[title_col] + df["direction"])
-                .reset_index(drop=True)
-            )
-            var_info["keep"] = (
-                ~np.where(
-                    var_info["direction"] == "+",
-                    var_info["vanished_positive_direction"],
-                    var_info["vanished_negative_direction"],
-                )
-                if hide_vanished
-                else True
-            )
-        else:
-            effect_data = embed.varm[key]
-            var_info = embed.var.assign(title=lambda df: df[title_col]).assign(direction="")
-            var_info["keep"] = ~var_info["vanished"] if hide_vanished else True
-
-        gene_names = adata.var_names if gene_symbols is None else adata.var[gene_symbols]
-        return (
-            pd.DataFrame(effect_data, columns=gene_names, index=var_info["title"])
-            .loc[var_info.query("keep == True").sort_values([order_col, "direction"])["title"]]
-            .T
-        )

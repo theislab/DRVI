@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING
 
 from scvi.external import DRVI as _UpstreamDRVI
 
-from drvi.internal.drvi._generative_mixin import SparseLatentMixin
+from drvi.internal.drvi._generative_mixin import GenerativeMixinPatch, SparseLatentMixin
 from drvi.internal.drvi._interpretability_mixin import InterpretabilityMixinPatch
 from drvi.internal.drvi._module import DRVIModule
 from drvi.internal.drvi._trainingplan import DRVITrainingPlan
@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-class DRVI(InterpretabilityMixinPatch, _UpstreamDRVI, SparseLatentMixin):
+class DRVI(InterpretabilityMixinPatch, GenerativeMixinPatch, _UpstreamDRVI, SparseLatentMixin):
     """Developmental DRVI model — :class:`scvi.external.DRVI` plus opt-in experimental features.
 
     .. warning::
@@ -39,9 +39,8 @@ class DRVI(InterpretabilityMixinPatch, _UpstreamDRVI, SparseLatentMixin):
       genes). See :class:`drvi.internal.drvi.DRVIModule`.
     * **Gradient scaling** (``gradient_scale``) — scale the gradient flowing from the decoder heads
       back into the decoder body/encoder (identity forward). See :class:`drvi.internal.drvi.DRVIModule`.
-    * **Interpretability fixes** — :meth:`set_latent_dimension_and_cell_stats` and a corrected
-      :meth:`get_effect_of_splits_out_of_distribution` from
-      :class:`drvi.internal.drvi.InterpretabilityMixinPatch`.
+    * **Interpretability fixes** — :meth:`set_latent_dimension_and_cell_stats` and corrected
+      interpretability scores from :class:`drvi.internal.drvi.InterpretabilityMixinPatch`.
 
     Parameters
     ----------
