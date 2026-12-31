@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning][].
 [keep a changelog]: https://keepachangelog.com/en/1.0.0/
 [semantic versioning]: https://semver.org/spec/v2.0.0.html
 
-## [0.2.9] - 2026-12-30
+## [0.2.9] - 2026-12-31
 
 ### Added
 - `model.set_latent_dimension_and_cell_stats` sets the latent dimension stats in `embed.var` and a per-cell decoder total in `embed.obs["drvi_decoder_log_total"]`.
