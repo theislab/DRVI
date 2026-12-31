@@ -12,6 +12,7 @@ import scvi
 import torch
 from lightning import LightningDataModule
 from scipy import sparse
+from scvi import REGISTRY_KEYS
 from torch.nn import functional as F
 
 from drvi.scvi_tools_based.module._constants import MODULE_KEYS
@@ -35,9 +36,8 @@ class InterpretabilityMixin:
         n_latent = latent.shape[-1]
         return latent.reshape(*latent.shape[:-1], n_split, n_latent // n_split).norm(dim=-1)
 
-    def _get_decoder_log_total(self, generative_outputs: dict) -> torch.Tensor:
+    def _get_decoder_log_total(self, unaggregated_params: torch.Tensor) -> torch.Tensor:
         """Each cell's total decoder output before the softmax, in log space, ``(n_cells,)``."""
-        unaggregated_params = generative_outputs[MODULE_KEYS.PX_UNAGGREGATED_PARAMS_KEY]["mean"]
         if self.module.split_aggregation == "logsumexp":
             return torch.logsumexp(unaggregated_params, dim=[-2, -1])
         elif self.module.split_aggregation == "sum":
@@ -46,36 +46,95 @@ class InterpretabilityMixin:
         else:
             raise NotImplementedError("Only logsumexp and sum aggregations are supported for now.")
 
-    def _get_direct_effect_of_latent_splits(self, generative_outputs: dict, add_to_counts: float) -> torch.Tensor:
-        """Per-split, per-gene effect ``(n_cells, n_splits, n_genes)`` from the decoder params."""
-        # n_samples x n_splits x n_genes
-        unaggregated_params = generative_outputs[MODULE_KEYS.PX_UNAGGREGATED_PARAMS_KEY]["mean"]
+    @torch.inference_mode()
+    def _get_null_params_cache(self) -> torch.Tensor | None:
+        """Cache of the decoder params at z = 0, ``(n_batch, *n_cats_per_cov, n_splits, n_genes)``.
+
+        None if the model has continuous covariates. Use :meth:`_get_cell_null_params` to get the values of cells.
+        """
+        if self.summary_stats.get("n_extra_continuous_covs", 0) > 0:
+            return None
+        n_cat_total = [self.summary_stats.n_batch, *self._get_n_cats_per_cov()]
+        all_cat_combinations = np.asarray(list(itertools.product(*[range(n) for n in n_cat_total])))
+        null_params = torch.cat(
+            [
+                gen_output[MODULE_KEYS.PX_UNAGGREGATED_PARAMS_KEY]["mean"]
+                for gen_output in self.iterate_on_decoded_latent_samples(
+                    z=np.zeros((len(all_cat_combinations), self.module.n_latent), dtype=np.float32),
+                    batch_values=all_cat_combinations[:, 0],
+                    cat_values=all_cat_combinations[:, 1:],
+                )
+            ]
+        )
+        return null_params.reshape(*n_cat_total, *null_params.shape[1:])
+
+    def _get_cell_null_params(self, tensors: dict, cached_null_params: torch.Tensor | None) -> torch.Tensor:
+        """Decoder params at z = 0 with the covariates of each cell, ``(n_cells, n_splits, n_genes)``."""
+        if self.summary_stats.get("n_extra_continuous_covs", 0) > 0:
+            n_cells = tensors[REGISTRY_KEYS.X_KEY].shape[0]
+            generative_input = self.module._get_generative_input(
+                tensors=tensors,
+                inference_outputs={MODULE_KEYS.Z_KEY: torch.zeros(n_cells, self.module.n_latent)},
+                library_to_inject=torch.ones(n_cells),
+            )
+            return self.module.generative(**generative_input)[MODULE_KEYS.PX_UNAGGREGATED_PARAMS_KEY]["mean"]
+        cat_covs = [tensors[key] for key in (REGISTRY_KEYS.BATCH_KEY, REGISTRY_KEYS.CAT_COVS_KEY) if key in tensors]
+        return cached_null_params[torch.cat(cat_covs, dim=1).long().unbind(dim=1)]
+
+    def _get_direct_effect_of_latent_splits(
+        self,
+        unaggregated_params: torch.Tensor,
+        log_add_to_counts: torch.Tensor,
+        cell_null_params: torch.Tensor,
+        compare_to: Literal["zero", "removed"],
+    ) -> torch.Tensor:
+        """Per-split, per-gene effect ``(n_cells, n_splits, n_genes)`` compared to the split at z = 0 or removed."""
+        if compare_to not in ("zero", "removed"):
+            raise ValueError(f"compare_to must be 'zero' or 'removed', got {compare_to!r}.")
         if self.module.split_aggregation == "logsumexp":
             # The formula for the effect in this case uses softmax. Note: softmax(x) == softmax(x + c) for any constant c
             # So we can ignore library size normalization and -log(K) stabilization in logsumexp aggregation.
-            # But the constant we add (add_to_counts) depends on the total decoder effects.
-            # We assume add_to_counts is added to each gene of a cell with total counts of 1e6.
-            decoder_log_total = self._get_decoder_log_total(generative_outputs)
-            log_add_to_counts = decoder_log_total + np.log(add_to_counts / 1e6)
             log_mean_params = torch.cat(
                 [unaggregated_params, log_add_to_counts[:, None, None].expand_as(unaggregated_params[:, :1])],
                 dim=-2,
             )  # n_samples x (n_splits + 1) x n_genes
-            return -torch.log(1 - F.softmax(log_mean_params, dim=-2)[:, :-1, :])
+            remaining_share = 1 - F.softmax(log_mean_params, dim=-2)[:, :-1, :]
+            if compare_to == "zero":
+                remaining_share += torch.exp(cell_null_params - torch.logsumexp(log_mean_params, dim=-2, keepdim=True))
+            return -torch.log(remaining_share)
         elif self.module.split_aggregation == "sum":
-            # TODO: consider library size for the sum aggregation case.
-            return torch.abs(unaggregated_params)
+            # "sum" aggregation averages the splits
+            effect = unaggregated_params - cell_null_params if compare_to == "zero" else unaggregated_params
+            return effect / self.module.n_split_latent
         else:
             raise NotImplementedError("Only logsumexp and sum aggregations are supported for now.")
+
+    @torch.inference_mode()
+    def _iterate_on_direct_effect_of_latent_splits(
+        self, add_to_counts: float, compare_to: Literal["zero", "removed"], **kwargs: Any
+    ):
+        """Yield ``(inference_outputs, decoder_log_total, effect_tensor)`` per minibatch of `iterate_on_ae_output`."""
+        cached_null_params = self._get_null_params_cache()
+        for tensors, inference_outputs, generative_outputs, _losses in self.iterate_on_ae_output(**kwargs):
+            unaggregated_params = generative_outputs[MODULE_KEYS.PX_UNAGGREGATED_PARAMS_KEY]["mean"]
+            cell_null_params = self._get_cell_null_params(tensors, cached_null_params)
+            decoder_log_total = self._get_decoder_log_total(unaggregated_params)
+            # We assume add_to_counts is added to each gene of a cell with total counts of 1e6.
+            log_add_to_counts = decoder_log_total + np.log(add_to_counts / 1e6)
+            effect_tensor = self._get_direct_effect_of_latent_splits(
+                unaggregated_params, log_add_to_counts, cell_null_params, compare_to
+            )
+            yield inference_outputs, decoder_log_total, effect_tensor
 
     @torch.inference_mode()
     def iterate_on_effect_of_splits_within_distribution(
         self,
         adata: AnnData | None = None,
         datamodule: LightningDataModule | None = None,
-        add_to_counts: float = 1.0,
+        add_to_counts: float = 10.0,
         deterministic: bool = True,
         directional: bool = True,
+        compare_to: Literal["zero", "removed"] = "zero",
         **kwargs: Any,
     ):
         """Iterate over the maximum effect of each split on the reconstructed expression params for all genes.
@@ -99,6 +158,8 @@ class InterpretabilityMixin:
             Makes model fully deterministic (e.g., no sampling in the bottleneck).
         directional
             Whether to consider the directional effect of each split.
+        compare_to
+            Reference for the effect of a split: "zero" (the split at z = 0) or "removed" (the split is left out).
         **kwargs
             Additional keyword arguments for the `iterate_on_ae_output` method.
 
@@ -113,20 +174,17 @@ class InterpretabilityMixin:
         Notes
         -----
         This function is experimental. Please use interpretability pipeline or DE instead.
-
-        The calculation depends on the model's split_aggregation:
-        - "logsumexp": Uses log-space softmax aggregation
-        - "sum": Uses absolute value summation
         """
-        for inference_outputs, generative_outputs, _losses in self.iterate_on_ae_output(
+        # effect_tensor: n_samples x n_splits x n_genes
+        for inference_outputs, _decoder_log_total, effect_tensor in self._iterate_on_direct_effect_of_latent_splits(
             adata=adata,
             datamodule=datamodule,
+            add_to_counts=add_to_counts,
             deterministic=deterministic,
+            compare_to=compare_to,
             **kwargs,
         ):
             latent = inference_outputs[MODULE_KEYS.QZM_KEY]  # n_samples x n_splits (n_splits == n_latent_dims)
-            # n_samples x n_splits x n_genes
-            effect_tensor = self._get_direct_effect_of_latent_splits(generative_outputs, add_to_counts)
 
             if directional:
                 pos_mask = (latent > 0).float().unsqueeze(-1)
@@ -148,6 +206,7 @@ class InterpretabilityMixin:
         adata: AnnData | None = None,
         datamodule: LightningDataModule | None = None,
         vanished_threshold: float = 0.5,
+        compare_to: Literal["zero", "removed"] = "zero",
     ) -> None:
         """Set the latent dimension and cell statistics of a DRVI embedding into an AnnData.
 
@@ -169,6 +228,8 @@ class InterpretabilityMixin:
         vanished_threshold
             Threshold for determining if a latent dimension has "vanished" (become inactive).
             Dimensions with max absolute values below this threshold are marked as vanished.
+        compare_to
+            Reference for the effect of a dimension: "zero" (the dimension at z = 0) or "removed" (it is left out).
 
         Returns
         -------
@@ -179,7 +240,7 @@ class InterpretabilityMixin:
         The following columns are added to `embed.var`:
 
         - `original_dim_id`: Original dimension indices
-        - `reconstruction_effect`: Reconstruction effect scores from the DRVI model
+        - `reconstruction_effect`: Total absolute effect on all genes in all cells
         - `order`: Ranking of dimensions by reconstruction effect (descending)
         - `max_value`: Maximum absolute value across all cells for each dimension
         - `mean`: Mean value across all cells for each dimension
@@ -196,26 +257,28 @@ class InterpretabilityMixin:
         - `drvi_decoder_log_total`: Each cell's total decoder output before the softmax, in log space.
           Used by :meth:`get_effect_of_splits_out_of_distribution` as the reference cell size.
 
+        The used parameters are stored in `embed.uns["drvi"]["latent_dimension_stats"]`.
+
         Examples
         --------
-        >>> latent_adata = model.get_latent_representation(adata, return_anndata=True)
+        >>> latent_adata = ad.AnnData(model.get_latent_representation(adata), obs=adata.obs.copy())
         >>> model.set_latent_dimension_and_cell_stats(latent_adata)
         >>> print(latent_adata.var[["order", "reconstruction_effect", "vanished"]].head())
         """
         if "original_dim_id" not in embed.var:
             embed.var["original_dim_id"] = np.arange(embed.var.shape[0])
 
+        effect_params = {"add_to_counts": 1.0, "compare_to": compare_to}
         reconstruction_effect = 0.0
-        decoder_log_total = []
-        for _inference_outputs, generative_outputs, _losses in self.iterate_on_ae_output(
-            adata=adata, datamodule=datamodule, deterministic=True
+        decoder_log_totals = []
+        # effect_tensor: n_samples x n_splits x n_genes
+        for _inference_outputs, decoder_log_total, effect_tensor in self._iterate_on_direct_effect_of_latent_splits(
+            adata=adata, datamodule=datamodule, deterministic=True, **effect_params
         ):
-            # effect_tensor: n_samples x n_splits x n_genes
-            effect_tensor = self._get_direct_effect_of_latent_splits(generative_outputs, add_to_counts=1.0)
-            reconstruction_effect = reconstruction_effect + effect_tensor.sum(dim=-1).sum(dim=0).cpu()
-            decoder_log_total.append(self._get_decoder_log_total(generative_outputs).cpu())
+            reconstruction_effect = reconstruction_effect + effect_tensor.abs_().sum(dim=-1).sum(dim=0).cpu()
+            decoder_log_totals.append(decoder_log_total.cpu())
 
-        embed.obs["drvi_decoder_log_total"] = torch.cat(decoder_log_total).numpy(force=True)
+        embed.obs["drvi_decoder_log_total"] = torch.cat(decoder_log_totals).numpy(force=True)
         embed.var["reconstruction_effect"] = 0.0
         embed.var.loc[embed.var.sort_values("original_dim_id").index, "reconstruction_effect"] = (
             reconstruction_effect.numpy(force=True)
@@ -237,6 +300,10 @@ class InterpretabilityMixin:
         embed.var["vanished"] = embed.var["max_value"] < vanished_threshold
         embed.var["vanished_positive_direction"] = embed.var["max"] < vanished_threshold
         embed.var["vanished_negative_direction"] = embed.var["min"] > -vanished_threshold
+        embed.uns.setdefault("drvi", {})["latent_dimension_stats"] = {
+            **effect_params,
+            "vanished_threshold": vanished_threshold,
+        }
 
     def set_latent_dimension_stats(
         self,
@@ -268,9 +335,10 @@ class InterpretabilityMixin:
         self,
         adata: AnnData | None = None,
         datamodule: LightningDataModule | None = None,
-        add_to_counts: float = 1.0,
+        add_to_counts: float = 10.0,
         deterministic: bool = True,
         directional: bool = True,
+        compare_to: Literal["zero", "removed"] = "zero",
         aggregations: Sequence[Literal["max", "linear_weighted_mean", "exp_weighted_mean"]] | str = "ALL",
         skip_threshold: float = 1.0,
         **kwargs: Any,
@@ -299,6 +367,8 @@ class InterpretabilityMixin:
             Whether to consider the directional effect of each split.
             If True, effects are computed separately for positive and negative
             latent values. If False, effects are computed over all samples.
+        compare_to
+            Reference for the effect of a split: "zero" (the split at z = 0) or "removed" (the split is left out).
         aggregations
             Aggregation methods to use across batches.
             If "ALL", all methods are used.
@@ -318,10 +388,6 @@ class InterpretabilityMixin:
 
         Notes
         -----
-        The calculation depends on the model's split_aggregation:
-        - "logsumexp": Uses log-space softmax aggregation
-        - "sum": Uses absolute value summation
-
         When `directional=True`, the score is computed separately:
         - Over samples where each dimension is positive (index 0 in first dimension)
         - Over samples where each dimension is negative (index 1 in first dimension)
@@ -329,7 +395,7 @@ class InterpretabilityMixin:
         Examples
         --------
         >>> # Get empirical scores (2, n_split, n_genes)
-        >>> scores = model.get_effect_of_splits_within_distribution(add_to_counts=1.0)
+        >>> scores = model.get_effect_of_splits_within_distribution()
         >>>
         >>> var_info = (
         ...     pd.concat([embed.var.assign(direction="+"), embed.var.assign(direction="-")])
@@ -339,7 +405,7 @@ class InterpretabilityMixin:
         >>>
         >>> effect_data = (
         ...     pd.DataFrame(
-        ...         np.concatenate([scores["max_possible"][0], scores["max_possible"][1]]),
+        ...         np.concatenate([scores["max"][0], scores["max"][1]]),
         ...         columns=model.adata.var_names,
         ...         index=var_info["title"],
         ...     )
@@ -361,6 +427,7 @@ class InterpretabilityMixin:
                 add_to_counts=add_to_counts,
                 deterministic=deterministic,
                 directional=directional,
+                compare_to=compare_to,
                 **kwargs,
             )
         ):
@@ -416,7 +483,7 @@ class InterpretabilityMixin:
         embed: AnnData,
         n_steps: int = 20,
         n_samples: int = 100,
-        add_to_counts: float = 1.0,
+        add_to_counts: float = 100.0,
         directional: bool = True,
         batch_size: int = scvi.settings.batch_size,
     ) -> dict[str, np.ndarray]:
@@ -563,7 +630,7 @@ class InterpretabilityMixin:
         embed: AnnData,
         methods: Sequence[str] | str = "OOD",
         directional: bool = True,
-        add_to_counts: float = 1.0,
+        add_to_counts: float | None = None,
         inplace: bool = True,
         **kwargs: Any,
     ) -> dict[str, np.ndarray] | None:
@@ -580,12 +647,13 @@ class InterpretabilityMixin:
             - "ALL": all methods are used
             - "IND": in-distribution interpretability methods are used
             - "OOD": out-of-distribution interpretability methods are used
-            - A sequence of specific method names
+            - A sequence of these or of specific method names (e.g. "OOD_combined")
         directional : bool, optional
             Whether to consider the directional effect of each split.
         add_to_counts : float, optional
-            Value to add to the counts before computing the logarithm.
+            Value to add to the counts (per 1e6 counts of a cell) before computing the logarithm.
             Used for numerical stability in log-space calculations.
+            If None, 10 is used for the IND methods and 100 for the OOD methods.
         inplace : bool, optional
             Whether to add the results to the embed.varm in place.
             If False, returns a dictionary instead.
@@ -598,8 +666,17 @@ class InterpretabilityMixin:
             If `inplace=False`, returns a dictionary containing interpretability scores for each method.
             Keys are formatted as "{method}_{aggregation}_{direction}" where direction
             is "positive" or "negative" if directional=True, otherwise omitted.
-            If `inplace=True`, returns None and stores results in `embed.varm`.
+            If `inplace=True`, returns None and stores results in `embed.varm`,
+            and the parameters used for each key in `embed.uns["drvi"]["interpretability_scores"][key]`.
         """
+        ind_params = inspect.signature(self.get_effect_of_splits_within_distribution).parameters
+        ood_params = inspect.signature(self.get_effect_of_splits_out_of_distribution).parameters
+        unknown_kwargs = kwargs.keys() - ind_params.keys() - ood_params.keys()
+        if unknown_kwargs:
+            raise TypeError(f"Unexpected keyword arguments: {sorted(unknown_kwargs)}.")
+        if add_to_counts is not None:
+            kwargs["add_to_counts"] = add_to_counts
+
         if methods == "ALL":
             methods = ["IND", "OOD"]
         elif isinstance(methods, str):
@@ -607,15 +684,17 @@ class InterpretabilityMixin:
         calculate_ind = any(method.startswith("IND") for method in methods)
         calculate_ood = any(method.startswith("OOD") for method in methods)
 
-        all_results = {}
+        all_results, used_params = {}, {}
         if calculate_ind:
-            sig = inspect.signature(self.get_effect_of_splits_within_distribution)
-            valid_kwargs = {k: v for k, v in kwargs.items() if k in sig.parameters}
+            valid_kwargs = {k: v for k, v in kwargs.items() if k in ind_params}
             result_dict = self.get_effect_of_splits_within_distribution(
-                directional=directional, add_to_counts=add_to_counts, aggregations="ALL", **valid_kwargs
+                directional=directional, aggregations="ALL", **valid_kwargs
             )
+            used_params["IND"] = {
+                k: kwargs.get(k, ind_params[k].default) for k in ("add_to_counts", "compare_to", "skip_threshold")
+            }
             for key, value in result_dict.items():
-                if key not in methods and "IND" not in methods:
+                if f"IND_{key}" not in methods and "IND" not in methods:
                     continue
                 if directional:
                     all_results[f"IND_{key}_positive"] = value[0]
@@ -623,13 +702,15 @@ class InterpretabilityMixin:
                 else:
                     all_results[f"IND_{key}"] = value
         if calculate_ood:
-            sig = inspect.signature(self.get_effect_of_splits_out_of_distribution)
-            valid_kwargs = {k: v for k, v in kwargs.items() if k in sig.parameters}
+            valid_kwargs = {k: v for k, v in kwargs.items() if k in ood_params}
             result_dict = self.get_effect_of_splits_out_of_distribution(
-                embed=embed, directional=directional, add_to_counts=add_to_counts, **valid_kwargs
+                embed=embed, directional=directional, **valid_kwargs
             )
+            used_params["OOD"] = {
+                k: kwargs.get(k, ood_params[k].default) for k in ("add_to_counts", "n_steps", "n_samples")
+            }
             for key, value in result_dict.items():
-                if key not in methods and "OOD" not in methods:
+                if f"OOD_{key}" not in methods and "OOD" not in methods:
                     continue
                 if directional:
                     all_results[f"OOD_{key}_positive"] = value[0]
@@ -642,6 +723,10 @@ class InterpretabilityMixin:
                 if key in embed.varm:
                     logger.warning(f"Key {key} already exists in embed.varm, overwriting.")
                 embed.varm[key] = value
+                method = key.split("_")[0]  # IND or OOD
+                embed.uns.setdefault("drvi", {}).setdefault("interpretability_scores", {})[key] = {
+                    **used_params[method]
+                }
         else:
             return all_results
 

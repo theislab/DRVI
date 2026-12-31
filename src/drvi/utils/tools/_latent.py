@@ -58,7 +58,7 @@ def set_latent_dimension_stats(
     Examples
     --------
     >>> # Backward-compatible usage
-    >>> latent_adata = model.get_latent_representation(adata, return_anndata=True)
+    >>> latent_adata = ad.AnnData(model.get_latent_representation(adata), obs=adata.obs.copy())
     >>> set_latent_dimension_stats(model, latent_adata, inplace=True)
     >>> # Preferred: call on the model directly
     >>> model.set_latent_dimension_and_cell_stats(latent_adata)

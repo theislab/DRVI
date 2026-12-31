@@ -284,8 +284,8 @@ class GenerativeMixin:
 
         Yields
         ------
-        tuple[dict[str, Any], dict[str, Any], Any]
-            Tuple of (inference_outputs, generative_outputs, losses) for each batch.
+        tuple[dict[str, torch.Tensor], dict[str, Any], dict[str, Any], Any]
+            Tuple of (tensors, inference_outputs, generative_outputs, losses) for each batch.
 
         Notes
         -----
@@ -301,7 +301,7 @@ class GenerativeMixin:
         >>> import anndata as ad
         >>> # Process data through autoencoder and aggregate results
         >>> store = []
-        >>> for inference_outputs, generative_outputs, losses in model.iterate_on_ae_output(
+        >>> for tensors, inference_outputs, generative_outputs, losses in model.iterate_on_ae_output(
         ...     adata=adata, deterministic=True
         ... ):
         ...     store.append(inference_outputs["qzm"].detach().cpu())
@@ -321,7 +321,7 @@ class GenerativeMixin:
                 self.module.fully_deterministic = True
             for tensors in tqdm(data_loader, mininterval=5.0):
                 loss_kwargs = {"kl_weight": 1}
-                yield self.module(tensors, loss_kwargs=loss_kwargs)
+                yield tensors, *self.module(tensors, loss_kwargs=loss_kwargs)
         except Exception as e:
             self.module.fully_deterministic = False
             raise e
